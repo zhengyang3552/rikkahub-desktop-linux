@@ -10,6 +10,13 @@ export function setMessageLoading(msg: Message, label = "正在生成回复") {
   msg.parts = [{ type: "loading", label }];
 }
 
+/** 摘除 loading 占位(setMessageLoading 的逆操作)。生成终局与 stop 端点共用:占位的
+ *  渲染不依赖 isGenerating,不摘就会在已完结消息上永久残留打字点。幂等。 */
+export function stripLoadingPlaceholder(msg: Message) {
+  if (!msg.parts.some((part) => isRecord(part) && part.type === "loading")) return;
+  msg.parts = msg.parts.filter((part) => !(isRecord(part) && part.type === "loading"));
+}
+
 export function finishReasoningParts(msg: Message) {
   const now = new Date().toISOString();
   msg.parts = msg.parts.map((part) => {
@@ -24,6 +31,22 @@ export function hasOpenReasoningPart(msg: Message) {
   return msg.parts.some((part) =>
     part && typeof part === "object" && !Array.isArray(part) && part.type === "reasoning" && !part.finishedAt
   );
+}
+
+/** 工具卡终局收口(finishReasoningParts 的对称物,#59 补完):已有输出而未落终点戳的
+ *  工具卡在此补 metadata.toolFinishedAt。覆盖"终局时刻已知、戳却缺失"的窗口——用户
+ *  点停止/发新消息打断待审批/审批恢复直写 output——有 output 即该工具已执行完毕,
+ *  此刻就是终点的最近真值。只补不覆盖(已有戳=更早的真实终点);pending 待审批卡
+ *  跳过(等待期间秒数照走是 #59 的刻意语义)。 */
+export function finishToolParts(msg: Message) {
+  const now = new Date().toISOString();
+  msg.parts = msg.parts.map((part) => {
+    if (!isRecord(part) || part.type !== "tool") return part;
+    if (!Array.isArray(part.output) || part.output.length === 0) return part;
+    if (isRecord(part.approvalState) && String(part.approvalState.type ?? "") === "pending") return part;
+    if (isRecord(part.metadata) && typeof part.metadata.toolFinishedAt === "string") return part;
+    return { ...part, metadata: { ...(isRecord(part.metadata) ? part.metadata : {}), toolFinishedAt: now } };
+  });
 }
 
 /** 把 loading / 占位 reasoning 替换成工具 part（协调器应用 tool_call_created 事件时调用）。 */
@@ -134,7 +157,7 @@ export function isEmptyAssistantPlaceholder(msg: Message | undefined): boolean {
   return !msg.parts.some((part) => {
     if (!isRecord(part)) return false;
     const t = part.type;
-    if (t === "tool" || t === "image" || t === "document" || t === "audio" || t === "video") return true;
+    if (t === "tool" || t === "notice" || t === "image" || t === "document" || t === "audio" || t === "video") return true;
     if (t === "text") return String(part.text ?? "").trim().length > 0;
     if (t === "reasoning") return String(part.reasoning ?? "").trim().length > 0;
     return false;

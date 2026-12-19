@@ -20,9 +20,12 @@ import type {
   AppErrorPushEventDto,
   AppErrorSnapshotEventDto,
   ConversationListInvalidateEventDto,
+  McpHealthSnapshotDto,
   MemorySnapshot,
   Settings,
 } from "~/types";
+import type { PluginInstallProgressEventDto, PluginReinstallStateEventDto } from "~/types/plugins";
+import type { UsageSnapshot } from "@server/model-providers/usage/types";
 
 export interface AppEventMap {
   settings: Settings;
@@ -30,6 +33,24 @@ export interface AppEventMap {
   app_errors_snapshot: AppErrorSnapshotEventDto;
   app_error: AppErrorPushEventDto;
   invalidate: ConversationListInvalidateEventDto;
+  mcp_health: McpHealthSnapshotDto;
+  provider_auth: ProviderAuthEventDto;
+  provider_usage: UsageSnapshot;
+  plugin_install_progress: PluginInstallProgressEventDto;
+  plugin_reinstall_state: PluginReinstallStateEventDto;
+}
+
+/** 订阅供应商登录进度(方案 §4.3 三态卡片)。凭据永不下发——只载阶段/验证码/地址。 */
+export interface ProviderAuthEventDto {
+  providerId: string;
+  flow: string;
+  phase: "select_method" | "waiting_input" | "waiting_browser" | "waiting_device_code" | "exchanging" | "success" | "error" | "cancelled";
+  methods?: ReadonlyArray<{ id: string; labelKey: string }>;
+  authUrl?: string;
+  deviceCode?: { userCode: string; verificationUri: string; expiresInSeconds?: number; autoOpenUrl?: string };
+  message?: string;
+  /** waiting_input 时的输入框占位提示(如 Copilot 企业域名)。 */
+  placeholder?: string;
 }
 
 type AppEventName = keyof AppEventMap;
@@ -39,9 +60,12 @@ const REPLAY_EVENTS: ReadonlySet<AppEventName> = new Set([
   "memory",
   "app_errors_snapshot",
   "invalidate",
+  "mcp_health",
+  "plugin_reinstall_state",
 ]);
 
-/** 与 worker 心跳判活(PORT_STALE_MS = 3 × 心跳间隔)保持一致,改动需两处同步。 */
+/** 与 worker 心跳判活(PORT_STALE_MS = 120s,已容住 Chromium 后台节流 1/min 的心跳,
+ *  见 worker 侧注释)保持同步:阈值不动,本值只影响页面自身 ping 频率。 */
 const WORKER_PING_INTERVAL_MS = 15_000;
 
 const listeners = new Map<AppEventName, Set<(data: never) => void>>();
@@ -72,8 +96,11 @@ interface WorkerToPageMessage {
   code?: number;
 }
 
-/** SharedWorker 共享连接。返回 false 表示环境不支持/构造失败,调用方回退直连。 */
+/** SharedWorker 共享连接。返回 false 表示环境不支持/构造失败/单窗口桌面壳无需 worker,调用方走直连。 */
 function startViaSharedWorker(): boolean {
+  // Tauri 原生桌面壳恒为单主窗口(无多浏览器标签页共享需求),直接走页内 SSE(同样只占 1 条连接),
+  // 彻底绕开 Linux WebKitGTK module SharedWorker 跨进程 IPC 缓冲延迟与启动期陈旧快照重放。
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) return false;
   if (typeof SharedWorker === "undefined") return false;
   try {
     const worker = new SharedWorker(new URL("../workers/app-events-worker.ts", import.meta.url), {

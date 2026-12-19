@@ -3,11 +3,24 @@
 
 import type { Settings } from "./settings";
 import type { MessagePart } from "./parts";
+import type { ConversationExtensionSelection } from "../../assistants/extension-selection";
 
 export * from "./parts";
 export * from "./dto";
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue | undefined };
+
+export type ReasoningEffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+export type ReasoningSelectionLevel = "off" | "auto" | ReasoningEffortLevel;
+export type ModelReasoningControlMode = "effort" | "budget" | "toggle" | "none";
+
+export interface ModelReasoningOverride {
+  mode: ModelReasoningControlMode;
+  /** 仅 mode === "effort" 时生效：允许选择的显式强度挡位子集（有序、非空）。 */
+  levels?: ReasoningEffortLevel[];
+  /** 是否允许选择「关闭思考」(off)。mode === "toggle" 时恒为 true；mode === "none" 时忽略。 */
+  canDisable?: boolean;
+}
 
 export interface Model {
   id: string;
@@ -26,6 +39,37 @@ export interface Model {
   providerOverwrite?: Partial<Provider> | null;
   /** 手动“+”添加的模型(modelId 用户可编辑);获取列表得到的模型无此标记,前端锁定 id。 */
   manuallyAdded?: boolean;
+  /** 用户显式设置的上下文窗口(token)。缺省/undefined = 自动识别(持续跟随目录更新);
+   *  正整数 = 用户手动覆盖(最高优先级)。与 APP 端 Model.contextLength 同名同类型。 */
+  contextLength?: number;
+  /** PC-only:用户显式覆盖的思考控制方式与挡位集。缺省/undefined = 自动识别(跟随 models.dev 与协议方言);
+   *  PC→APP 导出时剥离,PC→PC 备份原样保留。 */
+  reasoningOverride?: ModelReasoningOverride;
+  /** PC-only:用户在设置页显式手动关闭的能力集合(如 ["REASONING"])。
+   *  启动规范化、目录刷新与重拉模型列表时保留该关闭意图,避免自动能力回填违背用户选择;PC→APP 导出剥离。 */
+  disabledAbilities?: string[];
+}
+
+// ── 订阅制供应商登录(OAuth)────────────────────────────────────────────────
+// 授权流标识,与 pi-ai 内建 provider id 同名(openai-codex 等)——是跨「我们 / pi /
+// dsh 的 llm-pi-ai/<id> record」三方的公共键。credential 存 pi-ai OAuthCredential
+// 原样 opaque JSON(含 access/refresh/expires 及厂商扩展字段),刷新权唯一在核心
+// (model-providers/auth/),引擎只拿短命 access。
+// (openrouter 的订阅形态是余额制而非订阅,不纳入;flow 登记表见 model-providers/auth/flows.ts)
+export type OAuthFlowId =
+  | "openai-codex"
+  | "openai-chatgpt"
+  | "kimi-coding"
+  | "github-copilot"
+  | "xai"
+  | "anthropic";
+
+export interface ProviderOAuth {
+  flow: OAuthFlowId;
+  /** pi-ai OAuthCredential 原样 opaque JSON。refresh token 是长效凭证:永不下发前端
+   *  (stripAuthSecrets 剥成 oauthStatus)、PC→APP 导出剥离(不扩散到移动端 zip)。 */
+  credential: Record<string, JsonValue>;
+  signedInAt: number;
 }
 
 export interface Provider {
@@ -37,22 +81,70 @@ export interface Provider {
   shortDescription: string;
   description: string;
   apiKey: string;
+  // 订阅制登录:缺省 "apiKey"(老数据零感知);"oauth" 时凭证在 oauth、apiKey 恒为空。
+  // Provider.type 枚举不变(跨端共享,备份契约),Codex=openai+useResponseApi、Kimi/Claude=claude。
+  authMode?: "apiKey" | "oauth";
+  /** PC-only:所属预置目录项的固定 UUID(用于多开同族识别与删后归位;导出给 APP 时剥离)。 */
+  presetId?: string;
+  /** PC-only:订阅供应商的 OAuth flow 标识(支持同 flow 多账号未登录阶段识别;导出给 APP 时剥离)。 */
+  oauthFlow?: OAuthFlowId;
+  oauth?: ProviderOAuth;
   baseUrl: string;
   chatCompletionsPath?: string;
   useResponseApi?: boolean;
+  // 对齐安卓 ProviderSetting.Google.useInteractionsApi(APP 2.5.6 2cd62ad2):google 型
+  // 供应商走 Interactions API(POST /interactions,GA 2026-06)的开关,默认关(缺省/
+  // false 走 generateContent)。跨端共享字段:APP 同名 boolean 默认 false,形状无超界。
+  useInteractionsApi?: boolean;
+  // 对齐安卓 ProviderSetting.responsesPath(commit §2.3):Responses API 的请求路径,
+  // 默认 /responses,仅 useResponseApi 开启时生效。Azure/自建网关把 Responses 挂在
+  // 非标准路径时由用户改这里;留空回落 /responses。与 chatCompletionsPath 同语义、
+  // 互斥生效(同一时刻只有一个路径被 endpointFor 采用)。
+  responsesPath?: string;
   // 对齐安卓 commit e63d017：OpenAI provider 是否在历史回放里把
   // assistant 的 reasoning_content 也回传给上游。默认 true（保持过去行为）；
   // 用户可以为某些代理/平台关闭，避免它们因为不识别这个字段而拒绝请求。
   includeHistoryReasoning?: boolean;
   promptCaching?: boolean;
   promptCacheTtl?: "5m" | "1h";
+  // 「缓存预热」(方案 §5.17.3):工作区会话一轮之内在缓存到期前重发一次请求续期。三态,不填 = 官方端点与 Claude
+  // 订阅开、其余关(model-providers/prompt-cache-defaults.ts)。桌面端独有字段,APP 端解析时忽略。
+  promptCacheWarming?: boolean;
   // 专题12:OpenAI 系请求附带 prompt_cache_key=会话ID,官方端据此把同一会话路由到
   // 同一缓存分片提高命中率(codex 同款)。第三方兼容端可能不识别该字段报 400,
   // 故做成 provider 级开关,默认关。
   promptCacheKey?: boolean;
   testPassed?: boolean;
   testPassedAt?: number;
+  // 供应商级自定义请求头(对齐 APP #1952/ProviderSetting.customHeaders,APP 同名字段
+  // 默认空列表):对该供应商的全部请求(对话/辅助/图像/模型列表/余额/连通性测试)生效,
+  // 优先级最低——助手/模型层同名头覆盖。跨端共享字段:条目形状 {name,value} 与 APP
+  // CustomHeader 一致,备份互通零超界。
+  customHeaders?: JsonValue[];
   models: Model[];
+  // 余额查询专用密钥(可选,PC-only):供应商的余额接口要求与聊天不同的凭据时填这里
+  // (如 OpenRouter 的 Management Key——推理 key 查 /credits 必 403,管理密钥又不能做
+  // 推理,两把钥匙互斥)。空/缺省 = 用主 apiKey,行为与旧版完全一致。中性命名按能力不按
+  // 厂商:MiniMax Admin Key 等同款场景将来复用同一字段。仅余额出线路采用
+  // (checks.ts fetchProviderBalance),模型列表/连通性测试仍用主 apiKey。安卓端
+  // kotlinx ignoreUnknownKeys 对未知键静默忽略,跨端备份零风险(promptCacheWarming 同款)。
+  balanceApiKey?: string;
+  // 套餐额度查询(窗口轴,PC-only,model-providers/usage/ 探针体系):订阅/编程套餐的
+  // 百分比多窗口读数(5h/周/月/模型专属窗)。缺省 = 自动探测到可用探针即启用,
+  // enabled:false 显式关闭;adapter 手动指定探针 id(智谱个人/团队版同址分流);
+  // credentials 存探针声明的附加凭据(如智谱团队 org/project、火山 AK/SK),键集由
+  // 探针元数据(UsageProbeMeta.credentialFields)定义。金额轴余额仍是 balanceOption,
+  // 两轴独立。安卓端 kotlinx ignoreUnknownKeys 忽略,PC→APP 导出剥离(含敏感凭据)。
+  usageOption?: {
+    /** "auto"（缺省）= 全自动识别；"custom" = 用户自定义路径与 JSON 表达式；"off" = 关闭该供应商一切查账。 */
+    mode?: "auto" | "custom" | "off";
+    /** 历史字段兼容：旧版 enabled === false 等价于 mode === "off"。 */
+    enabled?: boolean;
+    /** 历史字段兼容：仅向后兼容旧 state 中手选过 zhipu-coding-plan-team 等探针的行。 */
+    adapter?: string;
+    /** 专属可选附加凭据（火山 AK/SK、智谱团队组织/项目 ID、NewAPI 系统访问令牌/User ID）。 */
+    credentials?: Record<string, string>;
+  };
   balanceOption: {
     enabled: boolean;
     apiPath: string;
@@ -97,6 +189,11 @@ export interface ProxyConfig {
   // 例 "*.internal.corp,10.0.0.0/8,git.company.com"。localhost/127.0.0.1/::1 永远 bypass(硬编码)。
   // 仅 mode=auto/manual 生效; env(Docker) / direct 忽略。
   bypassRules: string;
+  // 自定义 User-Agent(对齐安卓 networkSetting.userAgent)。空串 = 用品牌默认
+  // RikkaHub-Desktop/<version>(resolveUserAgent)。仅填了才覆盖默认值。
+  // 备份面:随 proxyConfig 走——给安卓的 settings.json 剥离 proxyConfig(其 userAgent 在
+  // networkSetting 下,本就不透传);pc-backup.json 完整保留(PC→PC 跨机恢复带上,合理)。
+  userAgent?: string;
 }
 
 export interface Assistant {
@@ -143,15 +240,28 @@ export interface Assistant {
   modeInjectionIds: string[];
   lorebookIds: string[];
   enabledSkills: string[];
+  /** PC-only:本助手启用的引擎插件 id(D16,与 mcpServers / enabledSkills 同一模式;插件记录在
+   *  settings.enginePlugins)。导出给 APP 时剥离,APP→桌面端导入按助手 id 还原桌面端的值。 */
+  enginePluginIds: string[];
   enableTimeReminder: boolean;
   allowConversationSystemPrompt: boolean;
-  /** 专题9:允许"会话级"绑定提示词注入/世界书(对齐安卓 Assistant.allowConversationPromptInjection)。
-   *  开启后生效的注入 id 集来自 Conversation.modeInjectionIds/lorebookIds,完全取代助手级集合。 */
+  /** 与 APP 共用的助手字段,界面已不再提供开关(会话层选择成为常态,D19)。桌面端只在读还没固定过选择的
+   *  老会话时认它(见 extension-selection.ts 的 LEGACY-READ);导出给 APP 时原样保留存量值。 */
   allowConversationPromptInjection: boolean;
 }
 
+/** 桌面端原生支持的 ASR 判别符。ASR 无注册表,这是「本端认识且能跑」的单源;
+ *  android-contract-sync.test.ts 会核它与安卓 ASRProviderSetting 的交集不放肆扩张。 */
+export const PC_KNOWN_ASR_TYPES = ["openai_realtime", "dashscope", "volcengine"] as const;
+export type PcNativeAsrType = (typeof PC_KNOWN_ASR_TYPES)[number];
+
+/** ASR type 是跨端共享枚举(APP ASRProviderSetting 现有 openai_realtime/dashscope/volcengine
+ *  /mimo/step 5 家)。mimo/step 是 APP 独家的 HTTP 一次性识别,桌面端暂不实现;但导入/导出
+ *  往返必须在存储层原样保留它们的判别符(否则 PC 会把配置无声重置成 openai_realtime,见
+ *  media/asr.ts normalizeAsrProviders 头注)。故 type 放开为 string,识别与降级由运行时守卫
+ *  (PC_KNOWN_ASR_TYPES / transcribeAudioWithAsrProvider / startAsrRealtimeSession 的 else 分支)。 */
 export interface AsrProvider {
-  type: "openai_realtime" | "dashscope" | "volcengine";
+  type: PcNativeAsrType | (string & {});
   id: string;
   name: string;
   apiKey: string;
@@ -167,7 +277,16 @@ export interface AsrProvider {
 }
 
 export interface TtsProvider {
-  type: "system" | "openai" | "gemini" | "minimax" | "qwen" | "groq" | "xai" | "mimo";
+  // type 是跨端共享枚举：PC 导出的备份会被 Android kotlinx.serialization 反序列化，
+  // 新增取值必须逐字等于 Android TTSProviderSetting 的 @SerialName（§4.5）。
+  // 判别符放开为 string(取并字面量保留自动补全):移动端新增的类型 PC 尚未实现时,导入/导出
+  // 往返必须在存储层原样保留其判别符——若在 normalize 处收敛成 "system",用户配置会被无声改写,
+  // 重新导出回 APP 即崩(见 media/tts.ts normalizeTtsProviders 头注)。识别与降级由运行时守卫
+  // (tts-providers/registry 的 TTS_PROVIDER_TYPES / generateSpeechWithTtsProvider 的查表未命中)。
+  type:
+    | "system" | "openai" | "gemini" | "minimax" | "qwen" | "groq" | "xai" | "mimo"
+    | "elevenlabs" | "step" | "fish-audio" | "volcengine"
+    | (string & {});
   id: string;
   name: string;
   apiKey: string;
@@ -177,11 +296,32 @@ export interface TtsProvider {
   voiceName?: string;
   voiceId?: string;
   language?: string;
+  // languageType 仅旧版 qwen3-tts 使用;qwen-audio-3.0 起改用 format/sampleRate,字段保留防丢数据。
   languageType?: string;
   emotion?: string;
   speed?: number;
   speechRate?: number;
   pitch?: number;
+  // qwen-audio-3.0 / fish-audio / step 的音频格式与采样率。
+  format?: string;
+  sampleRate?: number;
+  // elevenlabs
+  stability?: number;
+  similarityBoost?: number;
+  // step(camelCase 协议; instruction 仅 stepaudio-2.5-tts 生效)
+  responseFormat?: string;
+  volume?: number;
+  instruction?: string;
+  // fish-audio(referenceId=克隆音色; prosody 用 speed)
+  referenceId?: string;
+  temperature?: number;
+  topP?: number;
+  chunkLength?: number;
+  normalize?: boolean;
+  latency?: string;
+  // volcengine(豆包语音;speaker=音色 ID,resourceId 与开通服务绑定)
+  speaker?: string;
+  resourceId?: string;
 }
 
 export interface Message {
@@ -232,8 +372,8 @@ export interface Conversation {
   isPinned: boolean;
   createAt: number;
   updateAt: number;
-  /** 专题9:会话级绑定的注入/世界书 id(仅当助手开启 allowConversationPromptInjection 时生效,
-   *  对齐安卓 Conversation.modeInjectionIds/lorebookIds)。缺省 = 空集。 */
+  /** 会话层选择里的模式注入 / 世界书 id(与 APP 共用的两列;其余几类在 extensionSelection 里)。
+   *  取数规则见 extension-selection.ts 的 effectiveSelection。 */
   modeInjectionIds?: string[];
   lorebookIds?: string[];
   /** 工作区归属(agent 模式)。null/缺省 = 对话模式。创建时绑定,不随会话迁移。
@@ -248,6 +388,9 @@ export interface Conversation {
    *  (编码器自校验,编辑/fork 后失效记录自动跳过)。仅存 PC 自有库;跨端导出
    *  白名单不含此列。 */
   engineCompactions?: JsonValue[] | null;
+  /** 会话层的拓展选择(D19,P6a.4;模式注入 / 世界书在上面两列)。null / 缺省 = 还没固定过,
+   *  取数时跟随助手当前的默认;缺的键同理。规则在 assistants/extension-selection。仅存桌面端自有库。 */
+  extensionSelection?: ConversationExtensionSelection | null;
 }
 
 // ----- 工作区(agent 模式)领域模型 -----
@@ -255,7 +398,8 @@ export interface Conversation {
 export type WorkspaceType = "managed" | "folder";
 
 /** 审批档位(§3.2):read 恒免审;confirm_each=write/edit/bash 全审批;
- *  balanced=区内写免审、bash 审批;full_access=全免审(危险命令拦截独立于档位,恒生效)。 */
+ *  balanced=区内写免审、bash 审批;full_access=全免审——连危险命令静态拦截也跳过
+ *  (runtime.ts 执行层显式排除,用户选档即知情;恒生效的只剩体积闸门与保留设备名阻断)。 */
 export type WorkspacePermissionPreset = "confirm_each" | "balanced" | "full_access";
 
 /** 运行时健康状态(计算属性,不落库):missing = 根目录丢失(对齐安卓 BROKEN 语义,不静默删记录)。 */
@@ -288,6 +432,28 @@ export interface PcWorkspaceRow {
   last_access_at: number;
 }
 
+// 引擎私有条目两表的原始行(conversations/engine-entries.ts),payload / header 是 JSON 文本。
+export interface PcEngineSessionRow {
+  conversation_id: string;
+  engine: string;
+  format: string;
+  header: string;
+}
+export interface PcEngineEntryRow {
+  conversation_id: string;
+  engine: string;
+  seq: number;
+  format: string;
+  anchor_message_id: string;
+  entry_id: string | null;
+  payload: string;
+  digest: string | null;
+}
+export interface PcEngineTablesRows {
+  sessions: PcEngineSessionRow[];
+  entries: PcEngineEntryRow[];
+}
+
 export interface RequestLog {
   id: string;
   at: number;
@@ -305,6 +471,13 @@ export interface RequestLog {
   responseBody?: string;
   responseHeaders?: Record<string, string>;
   toolName?: string;
+  /** 请求体 / 响应体的字符数(PF.4):入列时记下,正文被释放后列表与详情仍能显示大小。 */
+  requestBodyLength?: number;
+  responseBodyLength?: number;
+  /** 正文因内存预算被释放(api/logs.ts 的 LOG_BODY_BUDGET_CHARS);条目本身还在。 */
+  bodiesReleased?: boolean;
+  /** "cache_warm" = 工作区引擎续期提示缓存的重发(契约 ModelRequestRecord.purpose):日志页标「预热」,不计入统计。 */
+  purpose?: "cache_warm";
 }
 
 // 与 logs 解耦的持久化请求统计累加器。logs 已改为内存态(重启清空,对齐移动端),
@@ -337,6 +510,20 @@ export interface StoredFile {
   backupName?: string;
 }
 
+export interface ImageCreationSession {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface GeneratedImageOrigin {
+  surface: "studio" | "chat";
+  conversationId?: string;
+  conversationTitle?: string;
+  messageId?: string;
+}
+
 export interface GeneratedImage {
   id: string;
   prompt: string;
@@ -346,10 +533,31 @@ export interface GeneratedImage {
   mime: string;
   model: string;
   modelId: string;
+  providerId?: string;
+  providerName?: string;
   type: "image_generation" | "image_edit";
   sourceFileIds: number[];
   sourcePaths?: string;
+  maskFileId?: number | null;
+  /** 改图/局部重绘/变体演进时的直接父作品 ID，用于构建无会话束缚的版本血缘链 (原图 → v1 → v2)。 */
+  parentImageId?: string;
+  /** 作品产出入口溯源：区分专业画板工作台 ("studio") 与主对话 ("chat")，支持跨端跳回原对话。 */
+  origin?: GeneratedImageOrigin;
+  sessionId?: string;
+  batchId?: string;
+  aspectRatio?: string;
+  resolution?: string;
+  width?: number;
+  height?: number;
+  quality?: string;
+  background?: string;
+  style?: string;
+  negativePrompt?: string;
+  seed?: number;
+  revisedPrompt?: string;
   createdAt: number;
+  /** 作品库只读投影项(来自存活会话的生成图,非画室账本条目):不可删除,只能跳回来源会话或克隆进画室。 */
+  readonly?: boolean;
 }
 
 export interface State {
@@ -361,8 +569,11 @@ export interface State {
   // B6-①a:备份导入流程的工作区暂存中转(dump format 2 的 pc_workspace 行),与 conversations
   // 同生命周期——finalize 随会话同事务灌库后 delete。仅暂存,运行时权威在活库。
   pcWorkspaces?: PcWorkspaceRow[];
+  // 备份导入流程的引擎私有条目暂存(dump format 3),同上生命周期;不写进 state.json。
+  pcEngineTables?: PcEngineTablesRows;
   files: StoredFile[];
   generatedImages: GeneratedImage[];
+  imageSessions?: ImageCreationSession[];
   logs: RequestLog[];
   stats: RequestStats;
   // 1.3.2 起,记忆由 memoryStore 管理(memory/ 目录),不再落进 state.json。这两个字段
@@ -488,6 +699,7 @@ export interface PcConversationRow {
   workspace_id?: string | null;
   workspace_cwd?: string | null;
   engine_compactions?: string | null;
+  extension_selection?: string | null;
 }
 export interface PcMessageNodeRow {
   id: string;
@@ -595,6 +807,9 @@ export interface AuxiliaryTextOptions {
   onDelta?: (text: string) => void;
   /** 取消信号（压缩等可被用户中止的辅助调用）：中止立即撕底层连接，不空耗轮次。 */
   signal?: AbortSignal;
+  /** 会话身份（§7.4/#1902）：标题/压缩等有会话上下文的调用传真实 conversationId；
+   *  缺省时注入层兜底随机 UUID（OpenCode Zen 拒收无会话头请求）。 */
+  conversationId?: string;
 }
 
 export interface AsrRealtimeSession {
@@ -609,4 +824,7 @@ export interface AsrRealtimeSession {
   finished: boolean;
   startedAt: number;
   volcSequence: number;
+  /** 语音模式去抖:上一个已发 turn_end 的 utterance 文本。Volcengine 的 definite=true 会随
+   *  累积 full-text 重复到达,凭此只在文本真正前进时才推一次「这句说完了」,防重复入队。 */
+  lastTurnEndText: string;
 }

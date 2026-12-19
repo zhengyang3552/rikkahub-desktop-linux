@@ -11,6 +11,7 @@
 /web-ui/.react-router/
 /web-ui/node_modules/
 /web-ui/src-tauri/binaries/*.exe
+/web-ui/src-tauri/binaries/rikkahub-server-*
 /web-ui/src-tauri/gen/
 /web-ui/src-tauri/permissions/
 /web-ui/src-tauri/target/
@@ -63,3 +64,4 @@ pc-server/tsconfig.unused.json
 
 # 参考项目（本地逆向研究用，613MB asar 等大文件，永不入库）
 /Reference-project/
+/.verify-drag/

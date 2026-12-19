@@ -21,18 +21,20 @@
 // (聊天引擎:internalMessages[0];pi:appendSystemPrompt 条目),保证聊天位序列稳定。
 
 import type { Assistant, Conversation, JsonValue, Message, MessagePart, Model } from "../foundation/types";
-import { applyPlaceholders, cloneJson, getStringArray, message, textFromParts } from "../foundation/utils";
+import { applyPlaceholders, cloneJson, message, textFromParts } from "../foundation/utils";
 import { state } from "../persistence/json-store";
 import {
   activePromptInjections as activePromptInjectionsCore,
   applyMessageTemplateToParts,
   applyPromptInjectionsToMessages,
+  createTemplateContext,
   templateVariables as templateVariablesCore,
+  type TemplateContext,
 } from "../assistants";
 
 // ---- 模板变量(与 conversation-encoding.templateVariables 同一装配,集中到此) ----
 
-export function templateVariables(messageText: string, role: string, assistant: Assistant, modelItem: Model, at?: Date) {
+export function templateVariables(messageText: string, role: string, assistant: Assistant, modelItem: Model, at?: Date, context?: TemplateContext) {
   return templateVariablesCore(
     messageText,
     role,
@@ -40,6 +42,7 @@ export function templateVariables(messageText: string, role: string, assistant: 
     modelItem,
     String(state.settings.displaySetting.userNickname ?? "").trim() || "User",
     at,
+    context,
   );
 }
 
@@ -50,22 +53,33 @@ function messageTimestamp(msg: Message): Date | undefined {
   return Number.isFinite(parsed) ? new Date(parsed) : undefined;
 }
 
-function timeReminderContent(current: Message, previous?: Message) {
+// 间隔超过该阈值才在 USER 消息前补时间提醒(首条恒提醒)。刻意硬编码不开放给用户:
+// 这是感知类节奏阈值,用户无需感知;10min 对齐桌面 IM 场景(APP 出厂默认 60min 偏久,
+// 间隔 10min~1h 的回来接着聊才是桌面高频)。可调则必须补分钟级文案分支。
+const TIME_REMINDER_GAP_THRESHOLD_SECONDS = 10 * 60;
+
+const WEEKDAY_LONG: Intl.DateTimeFormatOptions = { weekday: "long" };
+const DATETIME_MEDIUM: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "medium" };
+
+function timeReminderContent(current: Message, previous: Message | undefined, context: TemplateContext) {
   const currentTime = new Date(current.createdAt);
-  const weekday = new Intl.DateTimeFormat(undefined, { weekday: "long" }).format(currentTime);
-  const timeText = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" }).format(currentTime);
+  const weekday = context.format(WEEKDAY_LONG, currentTime);
+  const timeText = context.format(DATETIME_MEDIUM, currentTime);
   if (!previous) return `<time_reminder>Current time: ${weekday}, ${timeText}</time_reminder>`;
   const gapSeconds = Math.floor((Date.parse(current.createdAt) - Date.parse(previous.createdAt)) / 1000);
-  // createdAt 不可解析时 gapSeconds 为 NaN(NaN<=3600 为 false),原实现会输出 "NaN d",
-  // 用否定式条件一并挡掉;间隔 <=1h 不提醒,故不存在分钟级分支。
-  if (!(gapSeconds > 3600)) return "";
-  const gapText = gapSeconds < 86400
-    ? `${Math.floor(gapSeconds / 3600)} h`
-    : `${Math.floor(gapSeconds / 86400)} d`;
+  // createdAt 不可解析时 gapSeconds 为 NaN(NaN<=阈值 为 false),原实现会输出 "NaN d",
+  // 用否定式条件一并挡掉。三档文案与 APP TimeReminderTransformer.formatGap 一致(min/h/d)。
+  if (!(gapSeconds > TIME_REMINDER_GAP_THRESHOLD_SECONDS)) return "";
+  const gapText =
+    gapSeconds < 3600
+      ? `${Math.floor(gapSeconds / 60)} min`
+      : gapSeconds < 86400
+        ? `${Math.floor(gapSeconds / 3600)} h`
+        : `${Math.floor(gapSeconds / 86400)} d`;
   return `<time_reminder>Current time: ${weekday}, ${timeText} (${gapText} since last message)</time_reminder>`;
 }
 
-/** 在 USER 消息前插时间提醒(首条 USER 恒提醒,后续间隔 >1h 提醒)。
+/** 在 USER 消息前插时间提醒(首条 USER 恒提醒,后续间隔 >10min 提醒)。
  *  previousUserMessage: 调用方若已把 system 等前缀拼在序列前,传最后一条非 USER
  *  消息作为"首条 USER 的前一条"基准,保持与聊天引擎原语义(首条提醒看 gap)一致。
  *  返回新数组;提醒消息是新对象,调用方经 EnrichResult.syntheticIds 识别。 */
@@ -73,6 +87,7 @@ export function applyTimeReminders(
   messages: Message[],
   assistant: Assistant,
   previousUserMessage?: Message,
+  context: TemplateContext = createTemplateContext(),
 ): { messages: Message[]; syntheticIds: Set<string> } {
   if (!assistant.enableTimeReminder) return { messages, syntheticIds: new Set() };
   const out: Message[] = [];
@@ -81,7 +96,7 @@ export function applyTimeReminders(
   let previous = previousUserMessage;
   for (const selected of messages) {
     if (selected.role === "USER") {
-      const reminder = timeReminderContent(selected, firstUserReminderInjected ? previous : undefined);
+      const reminder = timeReminderContent(selected, firstUserReminderInjected ? previous : undefined, context);
       if (reminder) {
         const reminderMessage = message("USER", [{ type: "text", text: reminder }]);
         syntheticIds.add(reminderMessage.id);
@@ -97,24 +112,10 @@ export function applyTimeReminders(
 
 // ---- lorebook / 模式注入 ----
 
-export interface ConversationInjectionOverride {
-  modeInjectionIds: string[];
-  lorebookIds: string[];
-}
-
-/** 生效注入集合(专题9:助手允许会话级绑定时,生效 id 集完全来自会话)。 */
-export function activePromptInjections(
-  conversation: Conversation,
-  assistant: Assistant,
-  messages: Message[],
-): Array<Record<string, JsonValue>> {
-  const override = assistant.allowConversationPromptInjection === true
-    ? {
-        modeInjectionIds: getStringArray(conversation.modeInjectionIds),
-        lorebookIds: getStringArray(conversation.lorebookIds),
-      }
-    : undefined;
-  return activePromptInjectionsCore(assistant, messages, state.settings.lorebooks, state.settings.modeInjections, override);
+/** 生效注入集合。assistant 是会话视角下的助手(conversationAssistant),它的模式注入 / 世界书 id
+ *  已经是这个会话实际选的那一份(D19)。 */
+export function activePromptInjections(assistant: Assistant, messages: Message[]): Array<Record<string, JsonValue>> {
+  return activePromptInjectionsCore(assistant, messages, state.settings.lorebooks, state.settings.modeInjections);
 }
 
 /** 注入按位置分两路:系统位(before/after_system_prompt)返回文本,由调用方并入
@@ -136,26 +137,26 @@ export function splitInjectionsByPlacement(injections: Array<Record<string, Json
 
 /** 对单条消息应用占位符(非 ASSISTANT 的 {{message}} 等)与模板包装。
  *  与 conversation-encoding 里两条消费路径(OpenAI messages / Responses input)
- *  共用的 per-message 加工,抽出来供 pi 编码器复用。 */
+ *  共用的 per-message 加工,抽出来供 pi 编码器复用。逐消息调用时由调用方传同一个渲染上下文
+ *  (enrichMessages 每次请求建一个),格式化器整个请求只建一次。 */
 export function applyTemplateToMessage(
   selected: Message,
   template: string,
   role: string,
   assistant: Assistant,
   modelItem: Model,
+  context: TemplateContext = createTemplateContext(),
 ): MessagePart[] {
-  const rawContent = textFromParts(selected.parts);
   const messageAt = messageTimestamp(selected);
   if (selected.role === "ASSISTANT") {
     // 助手消息无占位符展开(rawContent 不进模板变量),只套模板。
-    return applyMessageTemplateToParts(selected.parts, "assistant", template, messageAt);
+    return applyMessageTemplateToParts(selected.parts, "assistant", template, messageAt, context);
   }
+  const variables = templateVariables(textFromParts(selected.parts), role, assistant, modelItem, messageAt, context);
   const placeholderParts = selected.parts.map((part) =>
-    part.type === "text"
-      ? { ...part, text: applyPlaceholders(String(part.text ?? ""), templateVariables(rawContent, role, assistant, modelItem, messageAt)) }
-      : part,
+    part.type === "text" ? { ...part, text: applyPlaceholders(String(part.text ?? ""), variables) } : part,
   );
-  return applyMessageTemplateToParts(placeholderParts, role, template, messageAt);
+  return applyMessageTemplateToParts(placeholderParts, role, template, messageAt, context);
 }
 
 // ---- 上下文滞回截断(专题11-P2-1) ----
@@ -166,6 +167,57 @@ export function truncationStartFor(messageCount: number, contextLimit: number): 
   if (!(contextLimit > 0) || messageCount <= contextLimit) return 0;
   const step = Math.max(1, Math.ceil(contextLimit * 0.2));
   return Math.floor((messageCount - contextLimit) / step) * step;
+}
+
+/** 已执行工具 = 有 output(与安卓 UIMessagePart.Tool.isExecuted 同义:output.isNotEmpty())。 */
+function toolPartExecuted(part: MessagePart): boolean {
+  return part.type === "tool" && Array.isArray(part.output) && part.output.length > 0;
+}
+
+/** 截断起点回退到安全边界,避免把 tool call 与其 result 拆散、或让上下文从半截工具
+ *  调用开始——对齐安卓 limitContext 的 alignContextStart。滞回/锚点起点是纯算术,不看
+ *  消息内容,可能恰好压在一对工具中间;一旦切开,编码侧会把"无对应 call 的 tool result"
+ *  发给上游,OpenAI/Claude 直接 400,且因前缀稳定会连续多轮 400。
+ *
+ *  只向前(下标减小)调整,因此不破坏"最多保留 limit 条"的下界;调整只依赖 [0,start)
+ *  区间,这部分对追加消息稳定。判定规则(与安卓一致):
+ *   R1 起点消息含已执行 tool → 其 call 在更早处已被切掉,往前找到那条"尚未执行(纯 call)"
+ *      的消息作为新起点(即这次调用真正的发起处)。
+ *   R2 起点消息含未执行 tool(纯 call) → 它是某次工具链的发起,往前归并到触发它的最近
+ *      一条 USER(工具链入口)。 */
+export function alignContextStart(messages: Message[], start: number): number {
+  let adjusted = Math.min(start, messages.length);
+  const visited = new Set<number>();
+  let needsAdjustment = true;
+  while (needsAdjustment && adjusted > 0) {
+    needsAdjustment = false;
+    if (visited.has(adjusted)) break; // 防御:环则停(正常路径不会触发)
+    visited.add(adjusted);
+    const current = messages[adjusted];
+    if (!current) break;
+    const tools = current.parts.filter((p): p is Extract<MessagePart, { type: "tool" }> => p.type === "tool");
+    // R1:当前含已执行 tool → 往前找对应的纯 call(未执行 tool)
+    if (tools.some((t) => toolPartExecuted(t))) {
+      for (let i = adjusted - 1; i >= 0; i--) {
+        if (messages[i].parts.some((p) => p.type === "tool" && !toolPartExecuted(p))) {
+          adjusted = i;
+          needsAdjustment = true;
+          break;
+        }
+      }
+    }
+    // R2:当前含未执行 tool(纯 call) → 往前归并到最近的 USER(工具链入口)
+    if (messages[adjusted].parts.some((p) => p.type === "tool" && !toolPartExecuted(p))) {
+      for (let i = adjusted - 1; i >= 0; i--) {
+        if (messages[i].role === "USER") {
+          adjusted = i;
+          needsAdjustment = true;
+          break;
+        }
+      }
+    }
+  }
+  return adjusted;
 }
 
 // ---- 主编排:富化管线(两引擎共用) ----
@@ -202,7 +254,7 @@ export interface EnrichResult {
  *  会被双重包装。纯函数:不改 conversation/assistant,合成消息 id 经 syntheticIds
  *  显式返回。 */
 export function enrichMessages(baseMessages: Message[], options: EnrichOptions): EnrichResult {
-  const { conversation, assistant, model } = options;
+  const { assistant, model } = options;
   const template = assistant.messageTemplate?.trim() || "{{ message }}";
 
   // 1. 窗口化:滞回截断与压缩切点锚取 max(锚不在序列中视为无锚)。与聊天引擎
@@ -211,13 +263,17 @@ export function enrichMessages(baseMessages: Message[], options: EnrichOptions):
   const anchorIndex = options.windowStartMessageId
     ? baseMessages.findIndex((msg) => msg.id === options.windowStartMessageId)
     : -1;
-  const start = Math.max(hysteresisStart, anchorIndex >= 0 ? anchorIndex : 0);
+  // 算术起点再经 alignContextStart 回退:保证切点不劈开任何 tool call/result 配对
+  // (对齐安卓 limitContext),否则编码侧会发出"无 call 的孤儿 result"触发上游 400。
+  const rawStart = Math.max(hysteresisStart, anchorIndex >= 0 ? anchorIndex : 0);
+  const start = alignContextStart(baseMessages, rawStart);
   const windowed = start > 0 ? baseMessages.slice(start) : baseMessages;
 
-  // 2. 模板/占位符逐消息渲染(一次到位:pi 编码器与聊天编码器吃同一份渲染产物)。
+  // 2. 模板/占位符逐消息渲染(一次到位:pi 编码器与聊天编码器吃同一份渲染产物)。整个请求共用一个渲染上下文。
+  const templateContext = createTemplateContext();
   const templated = windowed.map((msg) => {
     const role = msg.role === "SYSTEM" ? "system" : msg.role === "TOOL" ? "tool" : msg.role === "ASSISTANT" ? "assistant" : "user";
-    return { ...msg, parts: applyTemplateToMessage(msg, template, role, assistant, model) };
+    return { ...msg, parts: applyTemplateToMessage(msg, template, role, assistant, model, templateContext) };
   });
 
   // 3. 时间提醒(在模板之后、注入之前——提醒本身不套模板,与聊天引擎现状一致)。
@@ -225,10 +281,11 @@ export function enrichMessages(baseMessages: Message[], options: EnrichOptions):
     templated,
     assistant,
     options.timeReminderAnchor,
+    templateContext,
   );
 
   // 4. lorebook/模式注入:系统位文本抽出,聊天位消息插队(合成 id 并入返回集)。
-  const injections = activePromptInjections(conversation, assistant, withReminders);
+  const injections = activePromptInjections(assistant, withReminders);
   const { system, chat } = splitInjectionsByPlacement(injections);
   const withRemindersIds = new Set(withReminders.map((msg) => msg.id));
   const injected = applyPromptInjectionsToMessages(withReminders, chat);

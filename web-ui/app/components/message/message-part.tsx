@@ -1,19 +1,23 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 
+import { GENERATE_IMAGE_TOOL_NAME } from "@server/tools/generate-image-contract";
 import type { UIMessagePart } from "~/types";
 import type { AssistantProfile } from "~/types";
 
 import { ChainOfThought, type ChainOfThoughtProps } from "./chain-of-thought";
 import { AudioPart } from "./parts/audio-part";
 import { DocumentPart } from "./parts/document-part";
+import { GenerateImageToolCard } from "./parts/generate-image-tool-card";
 import { ImagePart } from "./parts/image-part";
+import { NoticeStepPart } from "./parts/notice-part";
 import { ReasoningStepPart } from "./parts/reasoning-step-part";
 import { TextPart } from "./parts/text-part";
 import { ToolPart as ToolStepPart, PendingToolAttentionCard } from "./parts/tool-part";
 import { WorkspaceActionCard, WorkspaceActionStep } from "./parts/workspace-tool-part";
 import { VideoPart } from "./parts/video-part";
 import { TypingIndicator } from "~/components/ui/typing-indicator";
+import { usePaneContainer } from "~/components/workspace/pane-container-context";
 import { applyAssistantRegexes } from "~/lib/assistant-regex";
 // 分组规则(抽屉合并方案,2026-09-05 拍板):连续 reasoning/工具调用合并进一张
 // 思维链大卡;抽出成独立卡的语义唯一=需要用户注意(pending 审批/失败的工作区动作)。
@@ -21,6 +25,7 @@ import { applyAssistantRegexes } from "~/lib/assistant-regex";
 import { groupMessageParts, thinkingBlockKey, type ThinkingStep } from "~/lib/message-grouping";
 import { isWorkspaceActionTool } from "~/lib/workspace-tool-model";
 import { useChainExpandStore } from "~/stores/chain-expand-store";
+import { CHAT_CONTAINER } from "~/stores/container-tabs-store";
 
 // 展开态主权(用户 2026-09-05 拍板):大卡的展开/折叠一旦由用户表态即归用户所有,
 // 系统自动行为(新事件到达/块弹出切链/虚拟化卸载重建)无权重置。状态存会话级
@@ -45,11 +50,16 @@ function ThinkingChainBlock({
 
 interface MessagePartsProps {
   parts: UIMessagePart[];
+  conversationId?: string;
+  activeChatModelId?: string | null;
   /** 展开态 store 键的命名空间;缺省时块身份仍稳定,仅跨消息撞键风险略升。 */
   messageId?: string;
   /** 域3-1 耗时计时基准:消息级时间戳(起点=首个内容到达,终点=协调器终局收口)。 */
   messageCreatedAt?: string;
   messageFinishedAt?: string | null;
+  /** 会话级"审批等待仍在挂起"(engineStatus awaiting_approval)——pending 工具卡
+   *  的计时存活信号,见 ToolPartProps.awaitingApproval。 */
+  awaitingApproval?: boolean;
   loading?: boolean;
   assistant?: AssistantProfile | null;
   role?: "USER" | "ASSISTANT" | "SYSTEM" | "TOOL";
@@ -58,9 +68,11 @@ interface MessagePartsProps {
     approved: boolean,
     reason: string,
     answer?: string,
+    alwaysAllowInSession?: boolean,
   ) => void | Promise<void>;
   onClickCitation?: (id: string) => void;
   citationOrdinalMap?: Map<string, number>;
+  citationInfoMap?: Map<string, string>;
 }
 
 function renderContentPart(
@@ -71,6 +83,7 @@ function renderContentPart(
   assistant?: AssistantProfile | null,
   role?: "USER" | "ASSISTANT" | "SYSTEM" | "TOOL",
   citationOrdinalMap?: Map<string, number>,
+  citationInfoMap?: Map<string, string>,
 ) {
   switch (part.type) {
     case "text":
@@ -85,6 +98,7 @@ function renderContentPart(
           isAnimating={loading}
           onClickCitation={onClickCitation}
           citationOrdinalMap={citationOrdinalMap}
+          citationInfoMap={citationInfoMap}
         />
       );
     case "image":
@@ -101,32 +115,40 @@ function renderContentPart(
       );
     case "loading":
       return <TypingIndicator className="px-1 py-2" />;
+    case "notice":
+      return null;
   }
 }
 
 export const MessageParts = React.memo(
   ({
     parts,
+    conversationId,
+    activeChatModelId,
     messageId,
     messageCreatedAt,
     messageFinishedAt,
+    awaitingApproval,
     loading = false,
     assistant,
     role,
     onToolApproval,
     onClickCitation,
     citationOrdinalMap,
+    citationInfoMap,
   }: MessagePartsProps) => {
     const { t } = useTranslation("message");
+    const isWorkspace = usePaneContainer() !== CHAT_CONTAINER;
     const groupedParts = React.useMemo(() => groupMessageParts(parts), [parts]);
     const hasContentPart = React.useMemo(
       () =>
         parts.some((part) => {
-          if (part.type === "text") return part.text.trim().length > 0;
+          if (part.type === "text") return /\S/.test(part.text);
           if (part.type === "image" || part.type === "video" || part.type === "audio")
-            return part.url.trim().length > 0;
+            return /\S/.test(part.url);
           if (part.type === "document")
-            return part.url.trim().length > 0 || part.fileName.trim().length > 0;
+            return /\S/.test(part.url) || /\S/.test(part.fileName);
+          if (part.type === "tool" && part.toolName === GENERATE_IMAGE_TOOL_NAME) return true;
           if (part.type === "loading") return false;
           return false;
         }),
@@ -144,7 +166,7 @@ export const MessageParts = React.memo(
     return (
       <>
         {loading && parts.length === 0 ? <TypingIndicator className="px-1 py-2" /> : null}
-        {groupedParts.map((block) => {
+        {groupedParts.map((block, blockIndex) => {
           if (block.type === "pendingTool") {
             // pending tool 从思考链中抽出，渲染独立 attention 卡片。ToolStepPart
             // 内部对 ask_user 已有专属醒目卡片；其它 pending tool 由我们在这里
@@ -157,7 +179,21 @@ export const MessageParts = React.memo(
                 loading={loading && block.tool.output.length === 0}
                 messageCreatedAt={messageCreatedAt}
                 messageFinishedAt={messageFinishedAt}
+                awaitingApproval={awaitingApproval}
                 onToolApproval={onToolApproval}
+              />
+            );
+          }
+
+          if (block.type === "imageTool") {
+            return (
+              <GenerateImageToolCard
+                key={`image-tool-${block.tool.toolCallId || block.index}`}
+                tool={block.tool}
+                messageGenerating={loading}
+                conversationId={conversationId}
+                activeChatModelId={activeChatModelId}
+                messageCreatedAt={messageCreatedAt}
               />
             );
           }
@@ -193,12 +229,31 @@ export const MessageParts = React.memo(
                 }
                 steps={block.steps}
                 renderStep={(step, stepIndex, { isFirst, isLast }) => {
+                  // 后继到达门控：链内仍有后续步骤，或链外已有正文/后续块挂载时，才触发上一步预览自动收起，
+                  // 消除多步衔接 100~600ms 空窗里的提前塌缩与高度仰卧起坐。
+                  const hasSuccessor =
+                    stepIndex < block.steps.length - 1 || blockIndex < groupedParts.length - 1;
                   if (step.type === "reasoning") {
-                    const stepKey = step.reasoning.createdAt ?? `part-${step.partIndex}`;
+                    const stepKey = `reasoning-${step.partIndex}`;
                     return (
                       <ReasoningStepPart
                         key={stepKey}
                         reasoning={step.reasoning}
+                        messageLoading={loading}
+                        hasSuccessor={hasSuccessor}
+                        isTransitional={stepIndex > 0 || blockIndex > 0}
+                        autoPreview={!isWorkspace}
+                        isFirst={isFirst}
+                        isLast={isLast}
+                      />
+                    );
+                  }
+
+                  if (step.type === "notice") {
+                    return (
+                      <NoticeStepPart
+                        key={`notice-${step.partIndex}`}
+                        notice={step.notice}
                         isFirst={isFirst}
                         isLast={isLast}
                       />
@@ -226,8 +281,10 @@ export const MessageParts = React.memo(
                       key={stepKey}
                       tool={step.tool}
                       loading={loading && step.tool.output.length === 0}
+                      compact={isWorkspace}
                       messageCreatedAt={messageCreatedAt}
                       messageFinishedAt={messageFinishedAt}
+                      awaitingApproval={awaitingApproval}
                       onToolApproval={onToolApproval}
                       isFirst={isFirst}
                       isLast={isLast}
@@ -248,6 +305,7 @@ export const MessageParts = React.memo(
                 assistant,
                 role,
                 citationOrdinalMap,
+                citationInfoMap,
               )}
             </React.Fragment>
           );

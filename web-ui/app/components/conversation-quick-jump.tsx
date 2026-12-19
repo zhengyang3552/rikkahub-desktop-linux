@@ -48,24 +48,27 @@ function getRoleDotClass(role: string): string {
   return "bg-foreground/80";
 }
 
-function getRoleLabel(
-  role: string,
-  t: (key: string, options?: Record<string, unknown>) => string,
-): string {
-  const normalizedRole = role.toUpperCase();
-  if (normalizedRole === "USER") return t("quick_jump.role_user");
-  if (normalizedRole === "ASSISTANT") return t("quick_jump.role_assistant");
-  return t("quick_jump.role_message");
+interface QuickJumpRoleLabels {
+  readonly user: string;
+  readonly assistant: string;
+  readonly message: string;
+  readonly jumpTemplate: (index: number, roleLabel: string) => string;
 }
 
-// C 族闪动/大会话性能修复:行组件 memo 化。此前每轮包一个 Radix Tooltip(带
-// context/state 的真组件),数千轮会话 = 数千个实例,挂载即卡数百 ms,且父组件
-// 每次重渲染(如流式期间)全量重画。现在行是纯展示按钮,预览浮层收敛为组件级
-// 单例(见下方 hover 面板):实例数 O(n)→O(1),active 变化只重画新旧两行。
+function getRoleLabelFromMap(role: string, labels: QuickJumpRoleLabels): string {
+  const normalizedRole = role.toUpperCase();
+  if (normalizedRole === "USER") return labels.user;
+  if (normalizedRole === "ASSISTANT") return labels.assistant;
+  return labels.message;
+}
+
+// C 族闪动/大会话性能修复:行组件 memo 化且零内部 useTranslation() 订阅。
+// 百轮长会话（200~400 行刻度）挂载与重渲染不在逐行挂 i18n context,active 变化只重画新旧两行。
 const QuickJumpRow = React.memo(function QuickJumpRow({
   item,
   index,
   isActive,
+  roleLabels,
   onItemClick,
   onHover,
   onLeave,
@@ -73,22 +76,19 @@ const QuickJumpRow = React.memo(function QuickJumpRow({
   item: ConversationQuickJumpItem;
   index: number;
   isActive: boolean;
+  roleLabels: QuickJumpRoleLabels;
   onItemClick: (index: number) => void;
   onHover: (index: number, el: HTMLElement) => void;
   onLeave: () => void;
 }) {
-  const { t } = useTranslation();
-  const roleLabel = getRoleLabel(item.role, t);
+  const roleLabel = getRoleLabelFromMap(item.role, roleLabels);
 
   return (
     <button
       type="button"
       data-jump-index={index}
-      className="flex w-8 items-center justify-start gap-1 transition-colors"
-      aria-label={t("quick_jump.jump_to_message", {
-        index: index + 1,
-        role: roleLabel,
-      })}
+      className="group/tick flex w-8 items-center justify-start gap-1 transition-colors active:opacity-70 active:duration-0"
+      aria-label={roleLabels.jumpTemplate(index + 1, roleLabel)}
       onClick={() => {
         onItemClick(index);
       }}
@@ -99,16 +99,17 @@ const QuickJumpRow = React.memo(function QuickJumpRow({
     >
       <span
         className={cn(
-          "h-1.5 w-5 rounded-full transition-colors",
+          "h-1.5 w-5 origin-right rounded-full transition-[background-color,scale] duration-(--ds-duration-micro) ease-(--ds-ease-swift) group-hover/tick:scale-x-125",
           getRoleLineClass(item.role),
-          isActive && "bg-foreground/80",
+          isActive && "scale-x-110 bg-foreground/80",
         )}
       />
       <span
         className={cn(
-          "size-1.5 rounded-full transition-opacity duration-200",
+          "size-1.5 rounded-full transition-opacity",
           getRoleDotClass(item.role),
-          isActive ? "animate-pulse opacity-100" : "opacity-0",
+          // 当前位置是静态信息,不闪:宽屏下跳转条常驻,常亮的呼吸点会一直抢眼。
+          isActive ? "opacity-100" : "opacity-0",
         )}
       />
     </button>
@@ -121,6 +122,16 @@ export const ConversationQuickJump = React.memo(function ConversationQuickJump({
   onItemClick,
 }: ConversationQuickJumpProps) {
   const { t } = useTranslation();
+  const roleLabels = React.useMemo<QuickJumpRoleLabels>(
+    () => ({
+      user: t("quick_jump.role_user"),
+      assistant: t("quick_jump.role_assistant"),
+      message: t("quick_jump.role_message"),
+      jumpTemplate: (index: number, role: string) =>
+        t("quick_jump.jump_to_message", { index, role }),
+    }),
+    [t],
+  );
   const canQuickJump = items.length > 1;
   const safeActiveIndex = Math.max(0, Math.min(activeIndex, items.length - 1));
   const listRef = React.useRef<HTMLDivElement>(null);
@@ -131,11 +142,18 @@ export const ConversationQuickJump = React.memo(function ConversationQuickJump({
     index: number;
     left: number;
     top: number;
+    tracked: boolean;
   } | null>(null);
 
   const handleHover = React.useCallback((index: number, el: HTMLElement) => {
     const rect = el.getBoundingClientRect();
-    setHovered({ index, left: rect.left - 8, top: rect.top + rect.height / 2 });
+    setHovered((prev) => ({
+      index,
+      left: rect.left - 8,
+      top: rect.top + rect.height / 2,
+      // 首次悬停立即就位(不从 y=0 飞来);在相邻刻度间滑动时丝滑纵向跟随。
+      tracked: prev !== null,
+    }));
   }, []);
 
   const clearHover = React.useCallback(() => setHovered(null), []);
@@ -167,7 +185,11 @@ export const ConversationQuickJump = React.memo(function ConversationQuickJump({
   const hoveredItem = hovered ? items[hovered.index] : undefined;
 
   return (
-    <div className="pointer-events-none absolute inset-y-0 left-1/2 z-20 hidden w-full max-w-3xl -translate-x-1/2 lg:block">
+    // 轨道悬在消息列(max-w-3xl=48rem)右侧外沿。只有容器比消息列宽出足够 gutter 时才
+    // 显示:52rem 阈值 = 48rem 消息列 + 4rem 让位空间。窄于此(分栏/小窗)整条隐藏,
+    // 而非压在正文上——判据取容器宽度(@container/timeline 由消息区声明),视口断点在
+    // 分栏下判不出单个窗格的真实宽度。
+    <div className="pointer-events-none absolute inset-y-0 left-1/2 z-20 hidden w-full max-w-3xl -translate-x-1/2 @min-[52rem]/timeline:block">
       <div className="pointer-events-auto absolute inset-y-4 -right-5 flex flex-col justify-center">
         <div
           ref={listRef}
@@ -180,6 +202,7 @@ export const ConversationQuickJump = React.memo(function ConversationQuickJump({
               item={item}
               index={index}
               isActive={index === safeActiveIndex}
+              roleLabels={roleLabels}
               onItemClick={onItemClick}
               onHover={handleHover}
               onLeave={clearHover}
@@ -192,12 +215,17 @@ export const ConversationQuickJump = React.memo(function ConversationQuickJump({
       </div>
       {hovered && hoveredItem ? (
         <div
-          className="pointer-events-none fixed z-50 max-w-64 -translate-x-full -translate-y-1/2 rounded-md bg-foreground px-3 py-1.5 text-left text-xs text-balance text-background shadow-elevated"
-          style={{ left: hovered.left, top: hovered.top }}
+          className={cn(
+            "pointer-events-none fixed top-0 left-0 z-50 max-w-64 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-elevated)] px-3 py-2 text-left text-xs text-balance text-[var(--ds-text-primary)] shadow-[var(--ds-elevation-200)]",
+            hovered.tracked && "transition-transform duration-(--ds-duration-micro) ease-(--ds-ease-swift)",
+          )}
+          style={{
+            transform: `translate3d(${hovered.left}px, ${hovered.top}px, 0) translate(-100%, -50%)`,
+          }}
         >
-          <div className="space-y-0.5">
-            <div className="text-mini text-background/75">
-              {hovered.index + 1}/{items.length} · {getRoleLabel(hoveredItem.role, t)}
+          <div className="rikkahub-animate-fade-in space-y-0.5">
+            <div className="text-mini tabular-nums text-[var(--ds-text-tertiary)]">
+              {hovered.index + 1}/{items.length} · {getRoleLabelFromMap(hoveredItem.role, roleLabels)}
             </div>
             <div>{hoveredItem.preview?.trim() || t("quick_jump.no_preview")}</div>
           </div>

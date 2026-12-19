@@ -5,8 +5,26 @@ import { formatKeyLocal, getStringArray, isRecord } from "../foundation/utils";
 import type { Assistant, JsonValue, MemorySettings } from "../foundation/types";
 import { isMcpToolEnabledForAssistant } from "./approval";
 import { listSkills } from "./skills";
+import { ASK_USER_TOOL_DESCRIPTION, ASK_USER_TOOL_NAME, askUserQuestionsSchema } from "./ask-user";
+import {
+  GENERATE_IMAGE_TOOL_DESCRIPTION,
+  GENERATE_IMAGE_TOOL_NAME,
+  type GenerateImageToolSchemaOptions,
+  generateImageToolParametersSchema,
+} from "./generate-image-contract";
+import { inlineMcpToolSchema } from "./schema-inline";
+import { isMcpServerSelected } from "./mcp-source";
 
-export function openAiSearchTools(enableWebSearch: boolean) {
+const SEARCH_QUERY_DESCRIPTION = "Focused search query";
+
+/** 选中的搜索服务认得的查询写法,写进 query 参数说明,模型才会用(DeepSeek 文档:1–128 字,运算符可组合)。 */
+const SEARCH_QUERY_SYNTAX: Readonly<Record<string, string>> = {
+  deepseek: 'Use 1-128 characters. Supports operators: site:, -site:, -keyword, "exact phrase", lang:zh,en, after:2025-01-01, before:2026-06-01.',
+};
+
+export function openAiSearchTools(enableWebSearch: boolean, serviceType = "") {
+  const syntax = SEARCH_QUERY_SYNTAX[serviceType.trim().toLowerCase()];
+  const queryDescription = syntax ? `${SEARCH_QUERY_DESCRIPTION}. ${syntax}` : SEARCH_QUERY_DESCRIPTION;
   return enableWebSearch
     ? [
       {
@@ -21,11 +39,17 @@ Today is ${formatKeyLocal(new Date())}.
 
 Response format:
 - items[].id (short id), title, url, text
+- images[]: image urls related to the query (may be empty)
 
 Citations:
 - After using results, add \`[citation,domain](id)\` after the sentence.
 - Multiple citations are allowed.
 - If no results are cited, omit citations.
+
+Images:
+- When images help the user understand the answer, embed relevant ones using Markdown: \`![](url)\`.
+- Embed 2 to 4 images, and only use urls from \`images[]\` (never fabricate or alter urls).
+- Usually place the images at the very beginning of your reply; skip them entirely if none are relevant.
 
 Example:
 The capital of France is Paris. [citation,example.com](abc123)
@@ -34,7 +58,7 @@ The population is about 2.1 million. [citation,example.com](abc123) [citation,ex
           parameters: {
             type: "object",
             properties: {
-              query: { type: "string", description: "Focused search query" },
+              query: { type: "string", description: queryDescription },
               // `max_results` deliberately omitted from the tool schema — see the search
               // execution in search/index.ts. The user-configured `resultSize` is the authoritative count;
               // letting the LLM specify max_results caused most models to silently downgrade
@@ -168,25 +192,12 @@ Do not mention to the user that you are saving a memory.`,
     tools.push({
       type: "function" as const,
       function: {
-        name: "ask_user",
-        description: "Ask the user one or more questions when you need clarification, additional information, or confirmation. Each question can optionally provide a list of suggested options for the user to choose from. The user may select an option or provide their own free-text answer for each question. The answers will be returned as a JSON object mapping question IDs to the user's responses.",
+        name: ASK_USER_TOOL_NAME,
+        description: ASK_USER_TOOL_DESCRIPTION,
         parameters: {
           type: "object",
           properties: {
-            questions: {
-              type: "array",
-              description: "List of questions to ask the user",
-              items: {
-                type: "object",
-                properties: {
-                  id: { type: "string", description: "Unique identifier for this question" },
-                  question: { type: "string", description: "The question text to display to the user" },
-                  options: { type: "array", description: "Optional suggested options", items: { type: "string" } },
-                  selection_type: { type: "string", enum: ["text", "single", "multi"], description: "Answer type" },
-                },
-                required: ["id", "question"],
-              },
-            },
+            questions: askUserQuestionsSchema(),
           },
           required: ["questions"],
         },
@@ -196,10 +207,32 @@ Do not mention to the user that you are saving a memory.`,
   return tools;
 }
 
+export interface OpenAiImageToolsOptions extends GenerateImageToolSchemaOptions {
+  /** 用户在「设置 › 模型 › 场景模型 › 图像生成」自定义的工具说明提示词；空白或未传时回落内置默认。 */
+  description?: string;
+}
+
+export function openAiImageTools(
+  enableImageGeneration = true,
+  options?: OpenAiImageToolsOptions,
+) {
+  if (!enableImageGeneration) return [];
+  const customDescription = options?.description?.trim();
+  return [
+    {
+      type: "function" as const,
+      function: {
+        name: GENERATE_IMAGE_TOOL_NAME,
+        description: customDescription || GENERATE_IMAGE_TOOL_DESCRIPTION,
+        parameters: generateImageToolParametersSchema(options),
+      },
+    },
+  ];
+}
+
 export function openAiMcpTools(assistant: Assistant, mcpServers: JsonValue[]) {
-  const selected = new Set(getStringArray(assistant.mcpServers));
   return (mcpServers as Array<Record<string, JsonValue>>)
-    .filter((server) => selected.has(String(server.id ?? "")) && isRecord(server.commonOptions) && server.commonOptions.enable !== false)
+    .filter((server) => isMcpServerSelected(assistant, server) && isRecord(server.commonOptions) && server.commonOptions.enable !== false)
     .flatMap((server) => {
       const serverId = String(server.id ?? "");
       const serverName = String((server.commonOptions as Record<string, JsonValue>).name ?? server.id ?? "mcp");
@@ -217,7 +250,12 @@ export function openAiMcpTools(assistant: Assistant, mcpServers: JsonValue[]) {
           function: {
             name: `mcp__${String(tool.name ?? "").replace(/[^a-zA-Z0-9_-]/g, "_")}`,
             description: String(tool.description ?? `MCP tool from ${serverName}`),
-            parameters: tool.inputSchema && typeof tool.inputSchema === "object" ? tool.inputSchema : { type: "object", properties: {} },
+            // $ref 内联展开(安卓 cf79246b 同款):Google 原生路不认悬空引用,整条请求
+            // 400;展开在声明单源处做,聊天引擎三家协议与 pi 引擎同源继承。无 $ref 时
+            // 原对象透传(零拷贝)。
+            parameters: tool.inputSchema && typeof tool.inputSchema === "object"
+              ? inlineMcpToolSchema(tool.inputSchema)
+              : { type: "object", properties: {} },
           },
         })).filter((tool) => tool.function.name !== "mcp__");
     });

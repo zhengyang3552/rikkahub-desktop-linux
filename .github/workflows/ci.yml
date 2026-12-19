@@ -16,25 +16,32 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.0'
+          bun-version: '1.4.5'
 
       # pi/ 是 gitignore 的本地浅克隆(vendored 源码),不进仓库。pc-server 直接
-      # import 其 TS 源码,缺它 tsc 报 57 个找不到模块。按 CLAUDE.md「pi vendor
-      # 维护手册」重建:浅克隆上游基线 + 应用 pi-patches/*.patch。
+      # import 其 TS 源码,缺它 tsc 报 57 个找不到模块。按 README.md「Maintaining Pi」
+      # 重建:浅克隆上游基线 + 应用 pi-patches/*.patch。
       # 装 pi 自己的依赖(proper-lockfile/typebox/openai 等,bun build 会把它们
       # 一并打包;缺了 bun build 报 Could not resolve)。pi 的 bun.lock 是
       # lockfileVersion 1,Bun 1.4.0 会迁移它,故不能用 --frozen-lockfile。
-      # packages/ai/src/providers/data/.manifest.json 是构建期生成物、git 不跟踪,
-      # 由 generate-models 从 models.dev 拉取生成(需网络,CI 有)。
+      # packages/ai/src/providers/data/ 是构建期生成物、git 不跟踪。模型数据走
+      # pi-model-data/ 快照(host 仓库 tracked,43 个分片,与下方 pin 的基线严格
+      # 配对)——不跑 generate-models:它按 models.dev 当天实时状态生成,不可复现
+      # (2026-09-21 kimi-for-coding 被摘除当日 CI 19 红)。快照在升级时按 nix pin
+      # (pi/nix/model-catalog.json 的 revision)从 pi.dev API 离线 hydrate 生成,
+      # 逐字节可复现,流程见 README.md「Maintaining Pi」第 3 步。check-model-data 守卫:
+      # 分片/manifest 不一致会让内建目录静默变空,粘贴后立即校验。
       - name: Restore pi vendor
         run: |
           git clone --filter=blob:none --no-checkout https://github.com/earendil-works/pi.git pi
           cd pi
-          git checkout 5cd93f688aaab89dbb6dfa4aca535f21796ae185
+          git checkout dd30101cfc5b0609411dd80b6f93adbc14db14cf
           git reset --hard
           git apply ../pi-patches/*.patch
           bun install
-          cd packages/ai && bun run generate-models
+          mkdir -p packages/ai/src/providers/data
+          cp ../pi-model-data/*.json ../pi-model-data/.manifest.json packages/ai/src/providers/data/
+          bun packages/ai/scripts/check-model-data.ts
 
       - name: Install pc-server dependencies
         working-directory: pc-server
@@ -62,6 +69,10 @@ jobs:
         working-directory: pc-server
         run: bun run smoke:backup-roundtrip
 
+      - name: Run engine contract smoke
+        working-directory: pc-server
+        run: bun run smoke:engine-contract
+
       - name: Check version consistency
         working-directory: pc-server
         run: bun run scripts/check-version-sync.ts
@@ -75,7 +86,29 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.0'
+          bun-version: '1.4.5'
+
+      # web-ui 测试经 @server 别名 import pc-server 模块(speech-catalog 契约锁拉
+      # media/tts → model-providers → message-builder → files/index,后者顶层
+      # import ../node_modules/mupdf/.../mupdf-wasm.wasm——文件路径解析不走 node
+      # module resolution,pc-server 的 node_modules 必须真实存在)。pi/ 同理:
+      # oauth/load.ts 等模块经 @server 链可达。两段都是 2026-10-05 v5 发版 CI 红
+      # 的实证链路,与 pc-server-checks 的 Restore pi vendor 同配方。
+      - name: Restore pi vendor
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/earendil-works/pi.git pi
+          cd pi
+          git checkout dd30101cfc5b0609411dd80b6f93adbc14db14cf
+          git reset --hard
+          git apply ../pi-patches/*.patch
+          bun install
+          mkdir -p packages/ai/src/providers/data
+          cp ../pi-model-data/*.json ../pi-model-data/.manifest.json packages/ai/src/providers/data/
+          bun packages/ai/scripts/check-model-data.ts
+
+      - name: Install pc-server dependencies
+        working-directory: pc-server
+        run: bun install --frozen-lockfile
 
       - name: Install web-ui dependencies
         working-directory: web-ui

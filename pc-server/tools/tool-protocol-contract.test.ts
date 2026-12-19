@@ -18,17 +18,19 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 
-import { SessionManager } from "../../pi/packages/coding-agent/src/core/session-manager.ts";
-import type { Message, Model, ToolPart } from "../foundation/types";
+import type { Assistant, Message, Model, Provider, ToolPart } from "../foundation/types";
 import { message } from "../foundation/utils";
 import {
-  appendAssistantApiMessages,
-  claudeToolResultBlock,
-  googleContentsFromApiMessages,
+  claudeMessagesFromUiMessages,
+  claudeToolResultBlockFromToolPart,
+  googleContentsFromUiMessages,
+  openAiChatMessagesFromUiMessages,
   responseApiMessagesFromUiMessages,
 } from "../inference-engine/message-builder";
+import { buildInteractionsRequestBody } from "../inference-engine/interactions";
 import { chatToolCallsFromNormalized, responseApiToolCallItems } from "../inference-engine/providers";
-import { seedPiSessionFromHistory } from "../pi-engine/context-encoder";
+import { createPiSessionFromView } from "../pi-engine/session-view";
+import { sessionViewOf } from "../test-utils/engine-session-view";
 
 /** 退化工具卡:参数与结果双缺。旧 id 串台产的幽灵卡、中断残留卡都是这个形状。 */
 const DEGENERATE: ToolPart = {
@@ -68,33 +70,46 @@ describe("A 行为:退化工具卡在每条上线路径都不得投影成空", (
     expect(call.call_id).toBe(output.call_id);
   });
 
-  test("chat-completions 历史编码 + Google contents(经同一 ApiMessage 中间层)", () => {
-    const items: Array<Record<string, unknown>> = [];
-    appendAssistantApiMessages(items as never, assistantRow(), true);
+  test("chat-completions 一跳历史编码 + Google generateContent / Interactions 一跳编码", () => {
+    const items = openAiChatMessagesFromUiMessages("", [assistantRow()], undefined, true);
     const assistantTurn = items.find((item) => Array.isArray(item.tool_calls))!;
     const toolTurn = items.find((item) => item.role === "tool")!;
     const toolCalls = assistantTurn.tool_calls as Array<{ function: { arguments: string } }>;
     expect(nonEmpty(toolCalls[0]!.function.arguments)).toBe(true);
     expect(nonEmpty(toolTurn.content)).toBe(true);
 
-    // Google 侧消费同一中间层:functionCall.args 是对象(空对象合法),functionResponse
-    // 的 result 文本不得为空——Gemini 不按必填拒,但"无结果"的表述必须与另两系一致。
-    const contents = googleContentsFromApiMessages(items as never);
+    // Google generateContent 一跳直出:functionResponse 的 result 文本不得为空。
+    const contents = googleContentsFromUiMessages([assistantRow()]);
     const responseTurn = contents.find((entry) =>
       Array.isArray(entry.parts) && entry.parts.some((part) => part && typeof part === "object" && "functionResponse" in part),
     )!;
     const fr = (responseTurn.parts as Array<Record<string, any>>)[0]!.functionResponse;
     expect(nonEmpty(fr.response.result)).toBe(true);
+
+    // Google Interactions 一跳直出:function_result 的 result 文本不得为空。
+    const interactionsBody = buildInteractionsRequestBody(
+      "",
+      [assistantRow()],
+      { modelId: "gemini-3.5-flash" } as unknown as Model,
+      { id: "a1" } as unknown as Assistant,
+      [],
+    );
+    const frStep = (interactionsBody.input as Array<Record<string, any>>).find((s) => s.type === "function_result")!;
+    expect(nonEmpty(frStep.result)).toBe(true);
   });
 
-  test("Claude tool_result(Anthropic 明确拒空 text block)", () => {
-    const block = claudeToolResultBlock({
-      role: "tool",
-      tool_call_id: DEGENERATE.toolCallId,
-      content: "",
-      _rikkahub_tool_output_parts: [],
-    } as never);
+  test("Claude 一跳编码与 tool_result(Anthropic 明确拒空 text block)", () => {
+    const block = claudeToolResultBlockFromToolPart(DEGENERATE as unknown as Record<string, unknown>);
     expect(nonEmpty(block.content)).toBe(true);
+
+    const wire = claudeMessagesFromUiMessages(
+      [assistantRow()],
+      { type: "claude", promptCaching: false } as unknown as Provider,
+    );
+    const toolResultMsg = wire.find((m) => m.role === "user")!;
+    const trBlock = toolResultMsg.content[0] as { type: string; content: unknown };
+    expect(trBlock.type).toBe("tool_result");
+    expect(nonEmpty(trBlock.content)).toBe(true);
   });
 
   test("流式续传投影(本轮 encodeNextTurn 的唯一入口)", () => {
@@ -104,11 +119,11 @@ describe("A 行为:退化工具卡在每条上线路径都不得投影成空", (
   });
 
   test("pi 引擎(工作区模式)上下文编码", () => {
-    const manager = SessionManager.inMemory(process.cwd());
-    seedPiSessionFromHistory({
-      manager,
-      history: [assistantRow()],
-      model: { modelId: "m", inputModalities: ["TEXT"] } as unknown as Model,
+    const { manager } = createPiSessionFromView({
+      cwd: process.cwd(),
+      conversationId: "conv-protocol",
+      view: sessionViewOf([assistantRow()]),
+      fallbackModelId: "m",
     });
     const toolResult = manager.buildSessionContext().messages.find((entry) => entry.role === "toolResult")!;
     expect(nonEmpty((toolResult as { content: unknown }).content)).toBe(true);
@@ -121,6 +136,9 @@ const REGISTERED_PROTOCOL_FILES: ReadonlySet<string> = new Set([
   // 三家 provider 的消息编码器:tool_calls.arguments 经 toolArgumentsJson,
   // 结果项经 toolResultTextForApi / claudeBlocksFromUiParts(内部同一占位常量)。
   "inference-engine/message-builder.ts",
+  // Gemini Interactions 路的 step 构造:function_call.arguments 从 toolArgumentsJson/
+  // JSON.parse 收口、function_result 经 toolResultTextForApi(空输出占位同常量)。
+  "inference-engine/interactions.ts",
   // 流式工具循环的 provider 适配层(含续传投影 responseApiToolCallItems /
   // chatToolCallsFromNormalized 与三家 encodeNextTurn)。
   "inference-engine/providers.ts",

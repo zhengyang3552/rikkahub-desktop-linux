@@ -3,10 +3,14 @@
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { basename, extname, join } from "node:path";
-import type { AssistantMemoryFile, Conversation, GlobalMemoryFile, JsonValue, State, StoredFile, WriteStrategy } from "../foundation/types";
-import { getStringArray, id, isRecord, mergeById, uniqueStrings } from "../foundation/utils";
+import type { AssistantMemoryFile, Conversation, GlobalMemoryFile, JsonValue, Provider, State, StoredFile, WriteStrategy } from "../foundation/types";
+import { getStringArray, isRecord, mergeById, uniqueStrings } from "../foundation/utils";
+import { normalizeDeletedPositions } from "../foundation/list-insert";
 import { assistantMemoryPath, dataDir, filesDir, globalMemoryPath, pendingMemoryPath, skillsDir, statePath } from "../foundation/paths";
 import { normalizeProxyConfig, normalizePreferredPort } from "../foundation/net";
+import { reconcilePluginMcpServers } from "../engines/plugin-mcp";
+import { normalizePluginMarketSources } from "../engines/plugin-market";
+import { normalizeEnginePluginRecords } from "../engines/plugins";
 import {
   CONVERSATIONS_SQLITE_MIGRATION,
   MEMORY_FILE_SPLIT_MIGRATION,
@@ -18,11 +22,18 @@ import {
   writeSlimStateJsonSyncForMemory,
 } from "./json-store";
 import { reportError } from "../observability/app-errors";
-import { getConversationsDb, migrateConversationsIntoDbBatched, openConversationsDb, resetConversationsDbTo } from "../conversations";
+import { DEFAULT_ASSISTANT_ID, getConversationsDb, migrateConversationsIntoDbBatched, openConversationsDb, resetConversationsDbTo } from "../conversations";
+import { pruneDuplicatedChatImagesFromStudioLedger } from "../conversations/image-projection";
+import { DEFAULT_ASSISTANT_NAME, SECOND_DEFAULT_ASSISTANT_ID } from "../assistants";
+import { reconcileSingleDefaultAssistant } from "../assistants/default-migration";
 import { setStartupPhase } from "../foundation/startup-gate";
-import { countConversations } from "../conversations/read-queries";
+import { countConversations, countConversationsByAssistant } from "../conversations/read-queries";
 import { GLOBAL_MEMORY_ID, memoryStore } from "../memory";
-import { NA_API_PRESET_MODELS, NA_API_PROVIDER_ID, SUNSET_PROVIDER_IDS, TENCENT_PROVIDER_ID, builtinProviderRank, enrichModel, inferModelAbilities, model } from "../model-providers";
+import { DEFAULT_AUTO_MODEL_ID, NA_API_PRESET_MODELS, NA_API_PROVIDER_ID, OAUTH_PROVIDER_IDS, SUNSET_PROVIDER_IDS, TENCENT_PROVIDER_ID, builtinProviderRank, catalogEntryById, enrichModel, isCoreProviderId, isPresetProviderConfigured, model, presetIdOfProvider } from "../model-providers";
+import { hostOfProvider } from "../model-providers/model-spec";
+import { isPresetOAuthProviderId } from "../model-providers/auth/flows";
+import { normalizeUserContextLength } from "../model-providers/model-limits";
+import { claudePromptCachingDefault } from "../model-providers/prompt-cache-defaults";
 import { normalizeTtsProviders } from "../media/tts";
 import { normalizeAsrProviders } from "../media/asr";
 import { normalizeS3Config, normalizeWebDavConfig } from "../app-config/backup-config";
@@ -30,9 +41,25 @@ import { hashFileSha256, rewriteAndroidFileUrlsDeep, rewritePcFileUrlsDeep } fro
 import { writeExtractedTextSidecar } from "../files/index";
 import { rebuildFtsFromNodeTable } from "../conversations/fts";
 import { normalizeRequestStats } from "../api/logs";
-import { DEFAULT_ASSISTANT_SYSTEM_PROMPT, SUNSET_TTS_PROVIDER_IDS, defaultSettings, defaultState } from "../app-config/defaults";
+import {
+  DEFAULT_ASSISTANT_SYSTEM_PROMPT,
+  PROVIDER_CATALOG_SLIM_MIGRATION,
+  SEARCH_CATALOG_SLIM_MIGRATION,
+  SINGLE_DEFAULT_ASSISTANT_MIGRATION,
+  SUNSET_SEARCH_SERVICE_TYPES,
+  SUNSET_TTS_PROVIDER_IDS,
+  defaultSettings,
+  defaultState,
+} from "../app-config/defaults";
+
+export {
+  PROVIDER_CATALOG_SLIM_MIGRATION,
+  SEARCH_CATALOG_SLIM_MIGRATION,
+  SINGLE_DEFAULT_ASSISTANT_MIGRATION,
+};
 import {
   DEFAULT_COMPRESS_PROMPT,
+  DEFAULT_IMAGE_GENERATION_PROMPT,
   DEFAULT_OCR_PROMPT,
   DEFAULT_PROMPT_OPTIMIZE_PROMPT,
   DEFAULT_SUGGESTION_PROMPT,
@@ -45,6 +72,56 @@ import {
 // 1.1.1 内置供应商重排迁移标记。模块级导出:恢复备份时由 backup/import.ts 预置
 // (备份里的 providers 顺序就是用户排好的顺序,恢复后重排只会破坏它,见 R4-1)。
 export const PROVIDER_REORDER_MIGRATION = "provider-reorder-1.1.1";
+
+// 2.0.0-preview-v4 二次重排(2026-09-26 用户拍板:钠API 前置 DeepSeek、智谱/月之暗面
+// 紧随、MiniMax/MIMO 贴腾讯混元、硅基流动下架)。同样登记进 import.ts 的恢复保证清单。
+export const PROVIDER_REORDER_MIGRATION_V2 = "provider-reorder-2.0.0-preview-v4";
+
+// 「Claude 提示缓存」改成三态、官方端点默认开(方案 §5.17.3,D31)。此前加载时把不填压成 false,官方端点上存着的
+// false 分不出是用户关的还是默认值,用户定统一改成开。迁移之后存下的 false 都是用户自己关的,所以标记随桌面端备份
+// 带走(BACKUP_CARRIED_MIGRATIONS):恢复新备份不再改用户的选择;旧备份没带标记,恢复后与升级同口径再跑一次。
+export const PROMPT_CACHE_OFFICIAL_DEFAULT_MIGRATION = "prompt-cache-official-default-2.0.0-preview-v6";
+
+// 描述设置数据形状(而非本机安装史)的迁移标记:写进 pc-backup.json,恢复时随设置一起回来(backup/export.ts)。
+// 含供应商/搜索引擎预置目录收纳标记:新备份带走后不会误收用户手动添加的空供应商/搜索项;旧备份不带标记,恢复时自动收纳。
+export const BACKUP_CARRIED_MIGRATIONS: readonly string[] = [
+  PROMPT_CACHE_OFFICIAL_DEFAULT_MIGRATION,
+  PROVIDER_CATALOG_SLIM_MIGRATION,
+  SEARCH_CATALOG_SLIM_MIGRATION,
+  SINGLE_DEFAULT_ASSISTANT_MIGRATION,
+];
+
+/** 判定搜索引擎条目是否已被用户配置过（用于老用户一次性收纳迁移与 APP→PC 导入防污染）。 */
+export function isSearchServiceConfigured(service: unknown): boolean {
+  if (!isRecord(service)) return false;
+  const type = String(service.type ?? "").trim().toLowerCase();
+  if (!type) return false;
+  if (type === "bing_local") return true;
+  if (type === "custom_js") return true;
+  if (service.testPassed === true) return true;
+  if (String(service.apiKey ?? "").trim() !== "") return true;
+  if (String(service.url ?? "").trim() !== "") return true;
+  if (String(service.engines ?? "").trim() !== "") return true;
+  if (String(service.username ?? "").trim() !== "") return true;
+  if (String(service.password ?? "").trim() !== "") return true;
+  const customUrl = String(service.customUrl ?? "").trim();
+  if (customUrl && !(type === "grok" && customUrl === "https://api.x.ai/v1/responses")) {
+    return true;
+  }
+  return false;
+}
+
+// 2026-09-26 预置供应商改名(显示名精简)。仅当存量行的 name 与旧默认逐字相等才替换
+// (D7/R1-11 纪律:用户改过一个字都不动)。不走迁移标记——幂等(改名后旧名不再相等),
+// 且备份恢复带回的旧名行下次启动同样自愈。
+const PRESET_PROVIDER_RENAMES: ReadonlyArray<{ id: string; from: string; to: string }> = [
+  { id: "3bc40dc1-b11a-46fa-863b-6306971223be", from: "智谱AI开放平台", to: "智谱" },
+  { id: "386e0f29-8228-4512-affe-8fd8add82d88", from: "Vercel AI Gateway", to: "Vercel" },
+  { id: OAUTH_PROVIDER_IDS["github-copilot"], from: "GitHub Copilot", to: "Copilot" },
+  // 2.0.0-preview-v6:ChatGPT 预置行拆成两轨(新版 Sign in with ChatGPT + 旧版 Codex),
+  // 旧行改名 "ChatGPT"→"ChatGPT (Codex)" 让位新行;用户改过名的行不动(D7 纪律)。
+  { id: OAUTH_PROVIDER_IDS["openai-codex"], from: "ChatGPT", to: "ChatGPT (Codex)" },
+];
 
 export function normalizeState(input: Partial<State>): State {
   const fresh = defaultState();
@@ -64,6 +141,17 @@ export function normalizeState(input: Partial<State>): State {
       : [],
     files: Array.isArray(input.files) ? input.files : [],
     generatedImages: Array.isArray(input.generatedImages) ? input.generatedImages : [],
+    imageSessions: Array.isArray(input.imageSessions)
+      ? input.imageSessions
+          .filter(isRecord)
+          .map((session) => ({
+            id: String(session.id ?? "").trim(),
+            title: String(session.title ?? "").trim() || "未命名创作",
+            createdAt: Number(session.createdAt ?? Date.now()),
+            updatedAt: Number(session.updatedAt ?? session.createdAt ?? Date.now()),
+          }))
+          .filter((session) => session.id.length > 0)
+      : [],
     logs: [],  // 内存态:启动清空,对齐移动端(performStateSave 写盘排除)
     stats: normalizeRequestStats(input.stats, Array.isArray(input.logs) ? input.logs : []),
     memories: Array.isArray(input.memories) ? input.memories.filter(isRecord).map((memory, index) => {
@@ -87,14 +175,40 @@ export function normalizeState(input: Partial<State>): State {
     launchCount: typeof input.launchCount === "number" ? input.launchCount : 0,
   };
   const defaults = defaultSettings();
-  normalized.settings.providers = mergeById(normalized.settings.providers ?? [], defaults.providers);
-  normalized.settings.providers = normalized.settings.providers.map((providerItem) => ({
+  // 预置项删除墓碑(R1-12 搜索服务同款):mergeById 会把缺省的预置供应商/助手无条件补回,
+  // 用户删掉的预置项重启即复活。墓碑住 settings、由删除端点写入、保存/重加撤销,随备份
+  // 天然往返(pc-backup 带走、安卓 zip 忽略未知键)。只拦"缺省补齐"——显式存在于列表的
+  // 条目永远保留(备份恢复带回的旧列表以在场为准)。老数据无该字段 → 空墓碑,行为不变。
+  normalized.settings.dismissedProviderIds = uniqueStrings(getStringArray(normalized.settings.dismissedProviderIds));
+  normalized.settings.dismissedAssistantIds = uniqueStrings(getStringArray(normalized.settings.dismissedAssistantIds));
+  normalized.settings.deletedProviderPositions = normalizeDeletedPositions(normalized.settings.deletedProviderPositions);
+  const dismissedProviderIds = new Set(normalized.settings.dismissedProviderIds);
+  const dismissedAssistantIds = new Set(normalized.settings.dismissedAssistantIds);
+  normalized.settings.providers = mergeById(
+    normalized.settings.providers ?? [],
+    defaults.providers.filter((item) => !dismissedProviderIds.has(item.id)),
+  );
+  normalized.settings.providers = normalized.settings.providers.map(({ promptCaching, promptCacheWarming, ...providerItem }) => ({
     ...providerItem,
-    promptCaching: providerItem.type === "claude" ? providerItem.promptCaching === true : providerItem.promptCaching,
+    // 「Claude 提示缓存」「缓存预热」都是三态,不填 = 按端点取默认(model-providers/prompt-cache-defaults.ts),这里只丢掉非布尔的脏值。
+    ...(typeof promptCaching === "boolean" ? { promptCaching } : {}),
+    ...(typeof promptCacheWarming === "boolean" ? { promptCacheWarming } : {}),
     promptCacheTtl: providerItem.promptCacheTtl === "1h" ? "1h" : "5m",
-    models: (providerItem.models ?? []).map((item) => enrichModel(item)),
+    models: (providerItem.models ?? []).map((item) => enrichModel(item, undefined, { host: hostOfProvider(providerItem) })),
   }));
-  normalized.settings.assistants = mergeById(normalized.settings.assistants ?? [], defaults.assistants);
+  normalized.settings.assistants = mergeById(
+    normalized.settings.assistants ?? [],
+    defaults.assistants.filter((item) => !dismissedAssistantIds.has(item.id)),
+  );
+  // 两个出厂默认助手改名迁移（D7/R1-11 同纪律）：此前出厂 name 为空串（界面回退“默认助手”），
+  // 现统一默认命名为 "Rikka"。仅当命中两个出厂默认助手 ID 且 name 为空时回填，用户自定义名称不动；
+  // 幂等，恢复旧备份或 APP 导入的空名默认助手也会自动对齐。
+  const defaultAssistantIds = new Set([DEFAULT_ASSISTANT_ID, SECOND_DEFAULT_ASSISTANT_ID]);
+  normalized.settings.assistants = normalized.settings.assistants.map((assistant) =>
+    defaultAssistantIds.has(assistant.id) && !String(assistant.name ?? "").trim()
+      ? { ...assistant, name: DEFAULT_ASSISTANT_NAME }
+      : assistant,
+  );
   // D7(复查):默认提示词曾把秒级 "Time: {{cur_datetime}}" 改为天级 "Date: {{cur_date}}"
   // (a63d46b,秒级时间让 system 每条消息都变、前缀缓存从该行起全部失效),但存量用户的
   // 助手仍带旧串。与 R1-11 同一模式:仅对"与旧默认逐字相等"的提示词做一次性替换,
@@ -121,8 +235,11 @@ export function normalizeState(input: Partial<State>): State {
       mcpToolOverrides: isRecord(assistant.mcpToolOverrides)
         ? assistant.mcpToolOverrides as Record<string, Record<string, { enable?: boolean; needsApproval?: boolean }>>
         : {},
+      enginePluginIds: uniqueStrings(getStringArray(assistant.enginePluginIds)),
     };
   });
+  normalized.settings.enginePlugins = normalizeEnginePluginRecords(normalized.settings.enginePlugins);
+  normalized.settings.pluginMarketSources = normalizePluginMarketSources(normalized.settings.pluginMarketSources);
   // memorySettings 规范化 + M1 迁移推断:老用户首次升级(settings 无 memorySettings)时,
   // 若所有助手 enableMemory=false,globalEnabled 默认 false(避免被动注入全局,违背用户意愿);
   // 否则默认 true。用户设过 memorySettings(存在)则保留,仅校验 writeStrategy 合法性。
@@ -164,6 +281,20 @@ export function normalizeState(input: Partial<State>): State {
   normalized.settings.ocrPrompt = normalized.settings.ocrPrompt || DEFAULT_OCR_PROMPT;
   normalized.settings.compressPrompt = normalized.settings.compressPrompt || DEFAULT_COMPRESS_PROMPT;
   normalized.settings.promptOptimizePrompt = normalized.settings.promptOptimizePrompt || DEFAULT_PROMPT_OPTIMIZE_PROMPT;
+  normalized.settings.imageGenerationPrompt = normalized.settings.imageGenerationPrompt || DEFAULT_IMAGE_GENERATION_PROMPT;
+  // 快速模型收敛(对齐 APP 2.4.16):标题/建议改用统一 fastModelId。老 state 若只有独立的
+  // titleModelId / suggestionModelId,把用户定制迁到 fastModelId(标题优先,其次建议,都默认则 AUTO),
+  // 并删除遗留键——单一来源,避免新旧两套模型 id 并存漂移。幂等:回填后旧键即清。
+  {
+    const legacy = normalized.settings as unknown as Record<string, unknown>;
+    if (typeof legacy.fastModelId !== "string" || !legacy.fastModelId) {
+      const legacyTitle = typeof legacy.titleModelId === "string" ? legacy.titleModelId : "";
+      const legacySuggestion = typeof legacy.suggestionModelId === "string" ? legacy.suggestionModelId : "";
+      normalized.settings.fastModelId = legacyTitle || legacySuggestion || DEFAULT_AUTO_MODEL_ID;
+    }
+    delete legacy.titleModelId;
+    delete legacy.suggestionModelId;
+  }
   // R1-11:标题/建议默认提示词的字数上限曾从 10 调到 15/18。旧做法是每次启动无条件正则
   // 替换 "not exceed 10 characters"——用户有意写 10 的自定义提示词被反复静默改掉。
   // 终极版不用迁移标记(pc-backup.json 不导出标记,恢复即丢,R1-12 已踩过这坑),改为
@@ -174,21 +305,35 @@ export function normalizeState(input: Partial<State>): State {
   if (normalized.settings.titlePrompt === legacyTitlePrompt) normalized.settings.titlePrompt = DEFAULT_TITLE_PROMPT;
   const legacySuggestionPrompt = DEFAULT_SUGGESTION_PROMPT.replace(`not exceed ${SUGGESTION_CHARACTER_LIMIT} characters`, "not exceed 10 characters");
   if (normalized.settings.suggestionPrompt === legacySuggestionPrompt) normalized.settings.suggestionPrompt = DEFAULT_SUGGESTION_PROMPT;
-  // Backfill REASONING ability for previously-saved models (e.g. claude-opus-4-6) whose
-  // abilities array was set before the inference regex covered them. Only adds — never removes.
+  // 清洗非法 contextLength(null/0/负数 → 省略回落自动识别);模型能力与 reasoningOverride/disabledAbilities
+  // 已在上方 enrichModel 单源完成合并与禁用项过滤。
   normalized.settings.providers = normalized.settings.providers.map((providerItem) => ({
     ...providerItem,
     models: (providerItem.models ?? []).map((modelItem) => {
-      const inferred = inferModelAbilities(modelItem.modelId);
-      const current = Array.isArray(modelItem.abilities) ? modelItem.abilities : [];
-      const merged = uniqueStrings([...current, ...inferred]);
-      return merged.length === current.length ? modelItem : { ...modelItem, abilities: merged };
+      if (!("contextLength" in modelItem)) return modelItem;
+      const valid = normalizeUserContextLength(modelItem.contextLength);
+      if (valid == null) {
+        const { contextLength: _drop, ...rest } = modelItem;
+        return rest;
+      }
+      return valid === modelItem.contextLength ? modelItem : { ...modelItem, contextLength: valid };
     }),
   }));
   // 下架清理(见 SUNSET_PROVIDER_IDS):仅删老用户 state 里残留、且从未配置 apiKey 的。
   normalized.settings.providers = normalized.settings.providers.filter(
     (providerItem) => !SUNSET_PROVIDER_IDS.has(providerItem.id) || String(providerItem.apiKey ?? "").trim() !== "",
   );
+  // 订阅供应商形态修复(两处历史 bug 的存量自愈,每次加载无条件执行,备份恢复带回的旧值同样覆盖):
+  // ① oauthStatus 是 stripAuthSecrets 下发前端的派生视图,不是存储字段。旧版 settings/provider
+  //    POST 曾把前端回传的视图落进 state(登出后残留 signedIn:true 让卡片一直显示已登录)。
+  // ② 预置订阅供应商是 OAuth-only 形态,authMode 恒为 "oauth"。旧版登出 / 滞后 draft 回写曾把它
+  //    冲成 apiKey——前端认不出订阅卡片、startLogin 拒绝再登录。
+  normalized.settings.providers = normalized.settings.providers.map((providerItem) => {
+    const { oauthStatus: _view, ...rest } = providerItem as Provider & { oauthStatus?: unknown };
+    const authMode = (isPresetOAuthProviderId(rest.id) || Boolean(rest.oauthFlow)) ? ("oauth" as const) : rest.authMode;
+    if (!("oauthStatus" in providerItem) && authMode === rest.authMode) return providerItem;
+    return authMode === undefined ? rest : { ...rest, authMode };
+  });
   // 1.1.1 供应商迁移:
   // (a) 腾讯 Hunyuan 改名为"腾讯混元"(mergeById 保留老 name,这里强制按 id 改名,配置不变)。
   // (b) 钠API 给从未配置过的老用户(models 为空)补上预置模型;已自定义 models 的不覆盖。
@@ -201,6 +346,58 @@ export function normalizeState(input: Partial<State>): State {
     }
     return providerItem;
   });
+  // 2026-09-26 改名(见 PRESET_PROVIDER_RENAMES 头注):条件替换,幂等,恢复路径同样自愈。
+  normalized.settings.providers = normalized.settings.providers.map((providerItem) => {
+    const rename = PRESET_PROVIDER_RENAMES.find((entry) => entry.id === providerItem.id);
+    return rename && providerItem.name === rename.from ? { ...providerItem, name: rename.to } : providerItem;
+  });
+  // 预置出厂域名迁域自愈（由 catalog.ts 的 autoHealBaseUrls 单一事实源驱动，当前含 MiniMax
+  // 2026-12 迁域前的 api.minimaxi.com）：仅当行归属对应预置族且 base 与登记的旧出厂地址逐字相等
+  // （剥尾斜杠）才幂等改写为新出厂；自定义地址一字节不动（D7 纪律）。切换侧由 base-urls.ts 同源兜底。
+  normalized.settings.providers = normalized.settings.providers.map((providerItem) => {
+    const presetId = presetIdOfProvider(providerItem);
+    const entry = presetId ? catalogEntryById(presetId) : undefined;
+    if (!entry?.autoHealBaseUrls?.length) return providerItem;
+    const trimmed = String(providerItem.baseUrl ?? "").trim().replace(/\/+$/, "");
+    const shouldHeal = entry.autoHealBaseUrls.some((oldUrl) => oldUrl.trim().replace(/\/+$/, "") === trimmed);
+    return shouldHeal ? { ...providerItem, baseUrl: entry.baseUrl } : providerItem;
+  });
+  // 钠API 坏余额模板收回(2026-12-11 实测证伪,见 catalog 钠API 项注释):旧出厂模板
+  // (/credits + data.total_credits,enabled:true)指向官方不存在的接口,点查询必 404。
+  // 预填是产品责任:存量行三字段与旧出厂逐字相等(用户没动过)→ 只翻 enabled:false
+  // 收回查询入口;用户改过任何一个字段(哪怕只换了 resultPath)都视为有意配置,一字节不动。
+  // 幂等:翻后不再匹配。与上面 MiniMax 迁移同为无标记自愈,备份恢复带回的旧值同样覆盖。
+  {
+    const isLegacyNaApiBalance = (option: unknown): boolean => {
+      if (!isRecord(option)) return false;
+      return option.enabled === true && String(option.apiPath ?? "") === "/credits"
+        && String(option.resultPath ?? "") === "data.total_credits";
+    };
+    normalized.settings.providers = normalized.settings.providers.map((providerItem) =>
+      presetIdOfProvider(providerItem) === NA_API_PROVIDER_ID && isLegacyNaApiBalance(providerItem.balanceOption)
+        ? { ...providerItem, balanceOption: { ...providerItem.balanceOption, enabled: false } as Provider["balanceOption"] }
+        : providerItem,
+    );
+  }
+  // 预置余额模板播种(catalog 金额轴模板的存量分发点,2026-12-11 起):预置行的
+  // balanceOption 仍是 provider() 出厂默认形态(enabled:false + /credits + data.total_usage,
+  // 即「从未配置过」的指纹)而 catalog 现在有模板 → 写入模板(含 enabled:true 默认启用,
+  // 产品原则②)。幂等:播种后形态不再是出厂默认,不再匹配;用户改过任何字段、手动
+  // 关过(钠API 收回形态 data.total_credits / 手动清空空串形态)都不匹配,一字节不动。
+  // 此后 catalog 新增/更新模板,存量预置行下次启动自动跟进,不再逐家写迁移。
+  {
+    const isUntouchedFactoryBalance = (option: unknown): boolean =>
+      isRecord(option) && option.enabled === false
+        && String(option.apiPath ?? "") === "/credits"
+        && String(option.resultPath ?? "") === "data.total_usage";
+    normalized.settings.providers = normalized.settings.providers.map((providerItem) => {
+      const presetId = presetIdOfProvider(providerItem);
+      const template = presetId ? catalogEntryById(presetId)?.balanceOption : undefined;
+      return template && isUntouchedFactoryBalance(providerItem.balanceOption)
+        ? { ...providerItem, balanceOption: { ...template } }
+        : providerItem;
+    });
+  }
   // 1.1.1:按预置顺序重排内置供应商(老用户也生效)。用户新增的自定义供应商不在
   // BUILTIN_PROVIDER_ORDER 里,rank 都是 MAX_SAFE_INTEGER,稳定排序后仍按原相对顺序
   // 排在内置供应商之后,不会被重排打乱。这是一次性迁移——记录在 appliedMigrations,
@@ -211,6 +408,38 @@ export function normalizeState(input: Partial<State>): State {
       (a, b) => builtinProviderRank(a) - builtinProviderRank(b),
     );
     normalized.appliedMigrations = [...appliedMigrations, PROVIDER_REORDER_MIGRATION];
+  }
+  // 2.0.0-preview-v4 二次重排(常量头注):老用户带着 1.1.1 标记也要重排一次。排序会把
+  // 不在 BUILTIN_PROVIDER_ORDER 册上的订阅行沉到末尾,故须重跑锚点归位把各家拉回锚点后
+  // (含 Copilot→Vercel 新锚)。同样一次性——登记标记,用户此后的手动排序不再被覆盖。
+  // appliedMigrations 此处须现读:上一块可能已追加旧标记,复用捕获值会把它冲掉。
+  const migrationsBeforeV2Reorder = Array.isArray(normalized.appliedMigrations) ? normalized.appliedMigrations : [];
+  if (!migrationsBeforeV2Reorder.includes(PROVIDER_REORDER_MIGRATION_V2)) {
+    normalized.settings.providers = [...normalized.settings.providers].sort(
+      (a, b) => builtinProviderRank(a) - builtinProviderRank(b),
+    );
+    normalized.appliedMigrations = [...migrationsBeforeV2Reorder, PROVIDER_REORDER_MIGRATION_V2];
+  }
+  // 2.0.0-preview-v8 供应商目录收纳（一次性）：老用户未配置过的非核心预置（6 订阅 + 7 预置）
+  // 移出左栏收进「添加供应商 / 订阅」目录；已配置过的原位保留不动。标记随桌面备份带走。
+  const migrationsBeforeProviderSlim = Array.isArray(normalized.appliedMigrations) ? normalized.appliedMigrations : [];
+  if (!migrationsBeforeProviderSlim.includes(PROVIDER_CATALOG_SLIM_MIGRATION)) {
+    normalized.settings.providers = normalized.settings.providers.filter((providerItem) => {
+      if (isCoreProviderId(providerItem.id)) return true;
+      if (!catalogEntryById(providerItem.id)) return true;
+      return isPresetProviderConfigured(providerItem);
+    });
+    normalized.appliedMigrations = [...migrationsBeforeProviderSlim, PROVIDER_CATALOG_SLIM_MIGRATION];
+  }
+  // 「Claude 提示缓存」改成按端点取默认(常量头注):官方端点上存着的 false 分不出是用户关的还是旧默认值,一律改成不填(= 开)。
+  const migrationsBeforePromptCache = Array.isArray(normalized.appliedMigrations) ? normalized.appliedMigrations : [];
+  if (!migrationsBeforePromptCache.includes(PROMPT_CACHE_OFFICIAL_DEFAULT_MIGRATION)) {
+    normalized.settings.providers = normalized.settings.providers.map((providerItem) => {
+      if (providerItem.promptCaching !== false || !claudePromptCachingDefault(providerItem)) return providerItem;
+      const { promptCaching: _legacyOff, ...rest } = providerItem;
+      return rest;
+    });
+    normalized.appliedMigrations = [...migrationsBeforePromptCache, PROMPT_CACHE_OFFICIAL_DEFAULT_MIGRATION];
   }
   // 专题3 H-1 存量自愈:历史版本的安卓 zip 导入只改写消息里的 file:///…/upload/<name>
   // 引用,settings(助手/用户头像等)漏改,安卓私有路径在 PC 上永远无法解析(头像丢失)。
@@ -243,26 +472,46 @@ export function normalizeState(input: Partial<State>): State {
   );
   const dismissedSearchTypes = new Set(normalized.settings.dismissedSearchServiceTypes);
   const searchTypeOf = (service: JsonValue) => String((service as Record<string, JsonValue>).type ?? "").toLowerCase();
-  normalized.settings.searchServices = normalized.settings.searchServices?.length
-    ? normalized.settings.searchServices
-    : defaults.searchServices.filter((service) => !dismissedSearchTypes.has(searchTypeOf(service)));
+  // 已废弃搜索引擎清理（见 SUNSET_SEARCH_SERVICE_TYPES，如 rikkahub）：无论是否跑过目录收纳迁移，
+  // 存量 state 或旧备份里的废弃条目一律移除，并按原选中项 id 重算 searchServiceSelected 下标防漂移。
+  {
+    const rawServices = Array.isArray(normalized.settings.searchServices)
+      ? (normalized.settings.searchServices as Array<Record<string, JsonValue>>)
+      : [];
+    const prevSelectedIdx = Number(normalized.settings.searchServiceSelected ?? 0);
+    const prevSelectedId = String(rawServices[prevSelectedIdx]?.id ?? "");
+    const activeServices = rawServices.filter((service) => !SUNSET_SEARCH_SERVICE_TYPES.has(searchTypeOf(service)));
+    const nextServices = activeServices.length
+      ? activeServices
+      : (defaults.searchServices.filter((service) => !dismissedSearchTypes.has(searchTypeOf(service))) as Array<Record<string, JsonValue>>);
+    const nextSelectedIdx = prevSelectedId
+      ? Math.max(0, nextServices.findIndex((service) => String(service.id ?? "") === prevSelectedId))
+      : 0;
+    normalized.settings.searchServices = nextServices;
+    normalized.settings.searchServiceSelected = Math.min(Math.max(0, nextSelectedIdx), Math.max(0, nextServices.length - 1));
+  }
+  // 2.0.0-preview-v8 搜索引擎目录收纳（一次性）：老用户未配置过的非免测引擎收进「添加」下拉；
+  // 保留内置免测 Bing 及全部已配置服务，并按原选中项 id 重算 searchServiceSelected 下标防漂移。
+  const migrationsBeforeSearchSlim = Array.isArray(normalized.appliedMigrations) ? normalized.appliedMigrations : [];
+  if (!migrationsBeforeSearchSlim.includes(SEARCH_CATALOG_SLIM_MIGRATION)) {
+    const prevServices = normalized.settings.searchServices as Array<Record<string, JsonValue>>;
+    const prevSelectedIdx = Number(normalized.settings.searchServiceSelected ?? 0);
+    const prevSelectedId = String(prevServices[prevSelectedIdx]?.id ?? "");
+    let kept = prevServices.filter((service) => isSearchServiceConfigured(service));
+    if (kept.length === 0) {
+      kept = defaults.searchServices.filter((service) => !dismissedSearchTypes.has(searchTypeOf(service))) as Array<Record<string, JsonValue>>;
+    }
+    const nextSelectedIdx = prevSelectedId
+      ? Math.max(0, kept.findIndex((service) => String(service.id ?? "") === prevSelectedId))
+      : 0;
+    normalized.settings.searchServices = kept;
+    normalized.settings.searchServiceSelected = Math.min(Math.max(0, nextSelectedIdx), Math.max(0, kept.length - 1));
+    normalized.appliedMigrations = [...migrationsBeforeSearchSlim, SEARCH_CATALOG_SLIM_MIGRATION];
+  }
   normalized.settings.webDavConfig = normalizeWebDavConfig(normalized.settings.webDavConfig);
   normalized.settings.s3Config = normalizeS3Config(normalized.settings.s3Config);
   normalized.settings.proxyConfig = normalizeProxyConfig(normalized.settings.proxyConfig);
   normalized.settings.preferredPort = normalizePreferredPort(normalized.settings.preferredPort);
-  // 内置搜索服务补齐(带墓碑豁免):type 不存在且用户没删过 → 补。新增内置服务时在
-  // 此登记即可,墓碑机制天然防复活,无需迁移标记。
-  const backfillSearchPresets: Array<Record<string, JsonValue>> = [
-    { type: "tinyfish", id: id(), name: "Tinyfish", apiKey: "" },
-    { type: "firecrawl", id: id(), name: "Firecrawl", apiKey: "" },
-    { type: "grok", id: id(), name: "Grok", apiKey: "", customUrl: "https://api.x.ai/v1/responses", model: "grok-4-fast" },
-  ];
-  for (const preset of backfillSearchPresets) {
-    const presetType = String(preset.type);
-    if (dismissedSearchTypes.has(presetType)) continue;
-    if (normalized.settings.searchServices.some((service) => searchTypeOf(service) === presetType)) continue;
-    normalized.settings.searchServices = [...normalized.settings.searchServices, preset];
-  }
   normalized.settings.asrProviders = normalizeAsrProviders(normalized.settings.asrProviders);
   normalized.settings.selectedASRProviderId = normalized.settings.asrProviders.some((provider) => provider.id === normalized.settings.selectedASRProviderId)
     ? normalized.settings.selectedASRProviderId
@@ -301,6 +550,8 @@ export function normalizeState(input: Partial<State>): State {
       delete clone.ssePostEndpoint;
       return clone as JsonValue;
     });
+    // 插件带来的 MCP 服务器跟插件记录对齐(记录没了的移除、启停镜像校正),覆盖备份恢复与手改设置文件。
+    normalized.settings.mcpServers = reconcilePluginMcpServers(normalized.settings.mcpServers, normalized.settings.enginePlugins);
   }
   return normalized;
 }
@@ -330,12 +581,23 @@ export async function loadState(): Promise<State> {
   openConversationsDb();
 
   // 读 state.json(旧版含 conversations / 新版瘦身 / 不存在)
-  let parsed: Partial<State>;
+  let parsed: Partial<State> | null = null;
   if (!existsSync(statePath)) {
     parsed = defaultState();
   } else {
+    // 读失败三分类(对齐 APP 70b382f5 的治本思路,PC 落在启动语义上):
+    //   ①不存在 → 全新安装,默认状态;
+    //   ②瞬时 IO 错误(Windows 反病毒/备份软件短暂锁文件的 EBUSY/EPERM 等) →
+    //     指数退避重读;三次仍失败则原样上抛——bootstrap 把启动标记为失败、/api 保持
+    //     503,重启即重试。绝不把 IO 错误当损坏回退备份:那样会把"文件好好的只是
+    //     暂时读不到"降级成最多旧一天的 daily.bak,随后首次落盘把旧状态写回,
+    //     一整天的配置变更(含新填的 API key)静默蒸发——正是安卓修复的灾难路径。
+    //   ③JSON 彻底损坏(SyntaxError) → 隔离原件后走恢复链(recovery → daily.bak →
+    //     pre-sqlite.bak),全败才回默认。
+    let text = "";
     try {
-      parsed = JSON.parse(readFileSync(statePath, "utf8")) as Partial<State>;
+      text = readStateFileWithRetry(statePath);
+      parsed = JSON.parse(text) as unknown as Partial<State>;
       // R1-2(终极补强):state.json 完好但磁盘上有更新鲜的 recovery——上次退出前落盘
       // 八连败写出的最后一笔抢救数据,不采用即静默丢弃最后一个会话期的全部变更。
       const fresher = maybeAdoptFresherRecovery(dataDir, statePath);
@@ -344,9 +606,14 @@ export async function loadState(): Promise<State> {
         parsed = fresher.state;
       }
     } catch (err) {
-      // 全面审查 1-2:state.json 损坏 → 按新鲜度走恢复链(recovery-*.json → daily.bak
-      // → pre-sqlite.bak),全部失败才回默认。原先只认化石 pre-sqlite.bak,磁盘上躺着
-      // performStateSave 兜底写出的最新 recovery 却从来无人读。
+      if (!(err instanceof SyntaxError)) throw err;
+      // 损坏原件隔离:数据目录里留 corrupt-<时间戳> 副本供排查/人工抢救
+      // (数据目录卫生已对同族只保最新一份、其余超龄 30 天清),再走恢复链。
+      try {
+        copyFileSync(statePath, `${statePath}.corrupt-${Date.now()}`);
+      } catch (quarantineErr) {
+        reportError("persistence", "warn", "损坏的设置文件备份失败,恢复继续但不留隔离副本", quarantineErr, "state_corrupt_quarantine_failed");
+      }
       console.error("[loadState] state.json 解析失败,按恢复链回退", err);
       const recovered = recoverStateFromBackups(dataDir, statePath);
       if (recovered) {
@@ -358,6 +625,10 @@ export async function loadState(): Promise<State> {
       }
     }
   }
+  // 损坏恢复链全败时 parsed 已是 defaultState;唯一 null 路径 = existsSync 竞态为真后
+  // 文件又被删掉(readStateFileWithRetry 的 ENOENT 抛出非 SyntaxError → 上面已上抛),
+  // 走不到这里——兜底一行纯粹给类型系统。
+  if (!parsed) parsed = defaultState();
 
   // 迁移 + 瘦身(首次升级)。返回 true=迁移完成(活库即权威);false=迁移失败。
   const migrated = await migrateConversationsIfNeeded(parsed);
@@ -376,12 +647,91 @@ export async function loadState(): Promise<State> {
   // performStateSave 按标记把它继续写回 state.json,下次启动重试迁移。运行时读路径
   // 已 DB 化,本次启动会话表现为空,但数据仍在 state.json,不丢。
   migrateMemoryFilesIfNeeded(state);
+  applySingleDefaultAssistantMigration(state);
   repairRelocatedFilePaths(state);
   migrateExtractedTextToSidecars(state);
   await migrateFileDedupIfNeeded(state);
+  pruneDuplicatedChatImagesFromStudioLedger(state, { persist: false });
   sweepStaleStateTempFiles(); // 1-4:此刻本进程尚未开始任何原子写,清扫安全
   sweepAgedRecoveryArchives(); // R1-2 ③:.applied 归档(已采用的 recovery)超龄 30 天清扫
   return state;
+}
+
+/** 在会话活库与记忆存储均已装载就绪后，执行默认助手合一整理并刷新记忆层的助手名快照。 */
+export function applySingleDefaultAssistantMigration(
+  stateObj: State,
+  options?: { androidImportGuardOnly?: boolean },
+): boolean {
+  const conversationCountsByAssistant = new Map<string, number>();
+  const db = getConversationsDb();
+  if (db) {
+    try {
+      for (const row of countConversationsByAssistant(db)) {
+        conversationCountsByAssistant.set(row.assistantId, (conversationCountsByAssistant.get(row.assistantId) ?? 0) + row.count);
+      }
+    } catch {
+      // 活库查询异常时回退内存会话列表（保守容错，不中断启动或恢复）
+    }
+  }
+  if (Array.isArray(stateObj.conversations)) {
+    for (const conv of stateObj.conversations) {
+      const aid = String(conv?.assistantId ?? "").trim();
+      if (aid) conversationCountsByAssistant.set(aid, (conversationCountsByAssistant.get(aid) ?? 0) + 1);
+    }
+  }
+
+  const memoryAssistantIds = new Set<string>();
+  for (const group of memoryStore.assistantGroups) {
+    if (group.assistantId && Array.isArray(group.memories) && group.memories.length > 0) {
+      memoryAssistantIds.add(group.assistantId);
+    }
+  }
+  for (const pending of memoryStore.pending) {
+    if (pending.assistantId) memoryAssistantIds.add(pending.assistantId);
+  }
+  if (Array.isArray(stateObj.memories)) {
+    for (const mem of stateObj.memories) {
+      const aid = String(mem?.assistantId ?? "").trim();
+      if (aid && aid !== GLOBAL_MEMORY_ID && aid !== "global") {
+        memoryAssistantIds.add(aid);
+      }
+    }
+  }
+
+  const changed = reconcileSingleDefaultAssistant(
+    stateObj,
+    { conversationCountsByAssistant, memoryAssistantIds },
+    options,
+  );
+  if (changed) {
+    memoryStore.refreshAssistantNames(stateObj.settings.assistants);
+  }
+  return changed;
+}
+
+/** 瞬时 IO 错误的指数退避重读(100ms→200ms→400ms)。JSON.parse 的 SyntaxError
+ *  语义上是"读到了但内容坏了",原样外抛由调用方走损坏恢复链——重试帮不了它。
+ *  readFn 参数仅供回归测试注入失败序列,生产恒走 node:fs。 */
+export function readStateFileWithRetry(statePathValue: string, readFn: (path: string) => string = (p) => readFileSync(p, "utf8")): string {
+  try {
+    return readFn(statePathValue);
+  } catch (err) {
+    if (!(err instanceof Error)) throw err;
+    const transient = /EBUSY|EPERM|EACCES|EAGAIN|UNKNOWN/i.test(err.message);
+    if (!transient) throw err;
+    console.warn(`[loadState] state.json 读取失败(疑似临时占用),重试:${err.message}`);
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const syncSleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+      syncSleep(100 * 2 ** (attempt - 1));
+      try {
+        return readFn(statePathValue);
+      } catch (retryErr) {
+        if (attempt === 3) throw retryErr;
+        console.warn(`[loadState] state.json 重试 ${attempt}/3 失败,继续退避`);
+      }
+    }
+    throw err; // unreachable(循环内必 return 或 throw),保类型完整
+  }
 }
 
 /** 全面审查 1-6:StoredFile.path 存绝对路径,便携布局(pc-data 随 exe)下用户移动安装目录/
@@ -444,9 +794,10 @@ async function migrateFileDedupIfNeeded(stateObj: State): Promise<void> {
     for (const f of stateObj.files) {
       let p = f.path && existsSync(f.path) ? f.path : "";
       if (!p) {
+        const byBase = f.path ? join(filesDir, basename(f.path)) : "";
         const ext = extname(f.fileName || "") || extname(f.path || "") || "";
-        const fallback = join(filesDir, `${f.id}${ext}`);
-        p = existsSync(fallback) ? fallback : "";
+        const byId = join(filesDir, `${f.id}${ext}`);
+        p = byBase && existsSync(byBase) ? byBase : existsSync(byId) ? byId : "";
       }
       if (!p) continue;
       const size = statSync(p).size;
@@ -514,11 +865,26 @@ async function migrateFileDedupIfNeeded(stateObj: State): Promise<void> {
           stateObj.generatedImages as unknown as JsonValue,
           idMap,
         ) as unknown as typeof stateObj.generatedImages;
-        stateObj.generatedImages = rewritten.map((img) =>
-          typeof img.fileId === "number" && idMap.has(img.fileId)
-            ? { ...img, fileId: idMap.get(img.fileId)! }
-            : img,
-        );
+        stateObj.generatedImages = rewritten.map((img) => {
+          const nextFileId =
+            typeof img.fileId === "number" && idMap.has(img.fileId)
+              ? idMap.get(img.fileId)!
+              : img.fileId;
+          const nextSourceIds = Array.isArray(img.sourceFileIds)
+            ? img.sourceFileIds.map((sid) => (idMap.has(sid) ? idMap.get(sid)! : sid))
+            : [];
+          const nextMaskId =
+            typeof img.maskFileId === "number" && idMap.has(img.maskFileId)
+              ? idMap.get(img.maskFileId)!
+              : img.maskFileId;
+          return {
+            ...img,
+            fileId: nextFileId,
+            sourceFileIds: nextSourceIds,
+            sourcePaths: nextSourceIds.length ? nextSourceIds.join(",") : "",
+            ...(nextMaskId !== undefined ? { maskFileId: nextMaskId } : {}),
+          };
+        });
       }
       const dupIds = new Set(idMap.keys());
       stateObj.files = stateObj.files.filter((f) => !dupIds.has(f.id));

@@ -2,21 +2,27 @@
 // 纪律：纯搬迁自 server.ts（阶段 5.3g），行为不变。
 
 import type { Assistant, AuxiliaryTextOptions, Conversation, Message, MessagePart, Model } from "../foundation/types";
-import { applyPlaceholders, id, isRecord, localeDisplayName, message, textFromParts, uniqueStrings } from "../foundation/utils";
+import { applyPlaceholders, id, isRecord, localeDisplayName, message, parseDataUrl, textFromParts, uniqueStrings } from "../foundation/utils";
 import { state } from "../persistence/json-store";
 import { broadcastConversation, broadcastEngineStatus } from "../api/sse";
 import { DEFAULT_AUTO_MODEL_ID, applyCustomBody, applyRequestHeaders, findModel } from "../model-providers";
+import { applyShaping, resolveProviderAuthForProvider, shapingFor } from "../model-providers/auth";
 import { endpointFor } from "../model-providers/checks";
-import { openAiMaxTokensField, reasoningLevelNormalized } from "../model-providers/request-dialect";
+import { openAiMaxTokensField } from "../model-providers/request-dialect";
 import { internalOutputCap, requiredOutputCap } from "../model-providers/model-limits";
 import {
+  applyReasoningToBody,
+  applySamplingToBody,
+  encodeReasoningPayload,
+  isSamplingAllowedForSpec,
+  resolveModelSpec,
+} from "../model-providers/model-spec";
+import {
   auxiliaryReasoningPayloadForProvider,
-  claudeThinkingPayload,
   dataUrlForMessageUrl,
   hostOfProvider,
   isModelAllowTemperature,
-  parseDataUrl,
-  supportsAbility,
+  responseApiReasoningForProvider,
   supportsInputModality,
 } from "../inference-engine/message-builder";
 import {
@@ -27,6 +33,7 @@ import {
   fetchText,
   modelsDevCache,
 } from "../inference-engine/providers";
+import { readReferenceImageFromUrl } from "../media/image-gen";
 import {
   DEFAULT_COMPRESS_PROMPT,
   DEFAULT_OCR_PROMPT,
@@ -38,8 +45,11 @@ import {
 } from "../app-config/prompts";
 import { compressing } from "./generation-state";
 import { getConversation, persistConversation, selectedConversationMessages } from "./index";
+import { releaseFilesOfRemovedMessages } from "../files/live-refs";
+import { reportError } from "../observability/app-errors";
 import { findAssistant, summaryAsText } from "./helpers";
 import { agentSummaryAsText, buildAgentCompactionContext, extractAgentActivity } from "../workspace/compaction";
+import { expandNotices } from "../inference-engine/notices";
 
 export function cleanAuxiliaryText(text: string, fallback = "") {
   const cleaned = text.replace(/^["“”'‘’]+|["“”'‘’]+$/g, "").trim();
@@ -48,6 +58,15 @@ export function cleanAuxiliaryText(text: string, fallback = "") {
     throw new Error("Auxiliary model returned empty response");
   }
   return cleaned;
+}
+
+function extractGeminiCandidateText(raw: any): string {
+  const parts = raw?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return "";
+  return parts
+    .filter((p: any) => p && typeof p === "object" && p.thought !== true && typeof p.text === "string")
+    .map((p: any) => p.text as string)
+    .join("");
 }
 
 function firstAuxiliaryLine(text: string) {
@@ -61,7 +80,9 @@ export function limitAuxiliaryText(text: string, limit: number) {
   return Array.from(text).slice(0, limit).join("");
 }
 
-export async function generateTitleForConversation(conversation: Conversation) {
+/** 标题生成。modelId 由调用方决定口径:自动生成传 resolveFastModelId()(没配就不该调到这里);
+ *  手动「重新生成标题」传会话模型兜底——那是用户显式点的一次动作,回退用主模型合理。 */
+export async function generateTitleForConversation(conversation: Conversation, modelId: string) {
   const summary = conversationSummary(conversation, 4).trim();
   const firstText = textFromParts(conversation.messages[0]?.messages[0]?.parts ?? []).trim();
   const content = summary || firstText;
@@ -70,8 +91,10 @@ export async function generateTitleForConversation(conversation: Conversation) {
     locale: localeDisplayName(),
     content: selectedConversationMessages(conversation).slice(-4).map(summaryAsText).join("\n\n"),
   });
-  const text = await fetchAuxiliaryText(state.settings.titleModelId, prompt, "title", {
-    reasoningLevel: "off",
+  // 推理档不传 → 默认 auto:让模型自行决定是否思考,不再硬编码 "off"(部分新模型思考
+  // 不可关,硬关反而出错;APP 亦默认 AUTO)。
+  const text = await fetchAuxiliaryText(modelId, prompt, "title", {
+    conversationId: conversation.id,
   });
   return limitAuxiliaryText(
     firstAuxiliaryLine(cleanAuxiliaryText(text, limitAuxiliaryText(firstText, TITLE_CHARACTER_LIMIT) || "New Conversation")),
@@ -120,7 +143,7 @@ export async function fetchAuxiliaryText(modelId: string, prompt: string, kind: 
   const selectedModel = modelItem.modelId === "auto" ? "gpt-4o-mini" : modelItem.modelId;
   const maxTokens = options.maxTokens ?? null;
   const reasoningLevel = options.reasoningLevel ?? null;
-  const stream = options.stream === true;
+  let stream = options.stream === true;
   // 取消信号:仅压缩链路(带 signal 调用)生效,其余调用方 undefined —— 与既有不传 signal 行为逐字节一致。
   const signal = options.signal;
   const pushDelta = (text: string) => {
@@ -141,13 +164,38 @@ export async function fetchAuxiliaryText(modelId: string, prompt: string, kind: 
       ? Object.entries(options.customBody).map(([key, value]) => ({ key, value }))
       : [],
   } as Assistant;
-  const headers = applyRequestHeaders({ "Content-Type": "application/json" }, assistant, providerItem, modelItem);
-  let endpoint = endpointFor(providerItem);
+  // 订阅供应商:凭据在服务端 oauth 里,apiKey 恒空——先经 resolveProviderAuthForProvider
+  // 解析(可能触发锁内刷新),后续注入点统一用 credentialHeaders 而非裸 apiKey。
+  const resolvedAuth = await resolveProviderAuthForProvider(providerItem, { signal });
+  // 只收 SSE 的订阅端点(声明 streamingOnly,如 Codex):非流式直发会被拒,强制走流式
+  // 收集——收集器返回完整文本,标题/建议这类无 onDelta 的调用方对差异无感。
+  if (providerItem.authMode === "oauth" && providerItem.oauth && shapingFor(providerItem.oauth.flow).streamingOnly) {
+    stream = true;
+  }
+  const headers = applyRequestHeaders(
+    { "Content-Type": "application/json", ...resolvedAuth.headers },
+    assistant,
+    providerItem,
+    modelItem,
+    options.conversationId,
+  );
+  let endpoint = endpointFor(providerItem, resolvedAuth.baseUrl);
   let body: Record<string, any>;
+  // 订阅供应商整形(Codex:删 max_output_tokens、并 include、补 originator/OpenAI-Beta 头)与主生成
+  // 路径同一时机:body 定稿后、applyCustomBody 前。辅助调用漏整形 = 标题/建议在 Codex 上 400。
+  const shaped = (draft: Record<string, any>) => {
+    if (providerItem.authMode === "oauth" && providerItem.oauth) {
+      applyShaping(providerItem.oauth.flow, headers, draft, providerItem.oauth.credential);
+    }
+    return draft;
+  };
+
   if (providerItem.type === "google") {
     // issue10:Gemini 鉴权统一走 x-goog-api-key 头,URL 不再带 ?key=(中转网关只认 header)。
-    headers["x-goog-api-key"] = providerItem.apiKey;
+    // 订阅供应商:google 暂无 oauth 形态,apiKey 恒空时 credentialHeaders 已含解析头。
+    if (providerItem.authMode !== "oauth") headers["x-goog-api-key"] = providerItem.apiKey;
     endpoint = `${providerItem.baseUrl.replace(/\/+$/, "")}/models/${selectedModel}:generateContent`;
+    const googleSpec = resolveModelSpec(modelsDevCache, { ...providerItem, useInteractionsApi: false }, modelItem);
     body = {
       contents: [{ role: "user", parts: [{ text: prompt }] }],
       generationConfig: {
@@ -155,47 +203,62 @@ export async function fetchAuxiliaryText(modelId: string, prompt: string, kind: 
         ...(options.temperature != null ? { temperature: options.temperature } : {}),
       },
     };
+    const effectiveGoogleOff = reasoningLevel
+      ? applyReasoningToBody(body, googleSpec, reasoningLevel).effectiveReasoningOff
+      : !googleSpec.reasoning.supported;
+    applySamplingToBody(body, googleSpec, effectiveGoogleOff);
     if (stream) {
       const streamEndpoint = `${providerItem.baseUrl.replace(/\/+$/, "")}/models/${selectedModel}:streamGenerateContent`;
       try {
-        return cleanAuxiliaryText(await fetchGoogleAuxiliaryStream(streamEndpoint, headers, applyCustomBody(body, assistant, modelItem), providerItem, pushDelta, signal));
+        return cleanAuxiliaryText(await fetchGoogleAuxiliaryStream(streamEndpoint, headers, applyCustomBody(shaped(body), assistant, modelItem), providerItem, pushDelta, signal));
       } catch {
         // Fall back to non-streaming auxiliary calls; some compatible gateways do not expose Gemini streaming.
       }
     }
-    return fetchText(endpoint, headers, applyCustomBody(body, assistant, modelItem), providerItem, (raw) => raw.candidates?.[0]?.content?.parts?.[0]?.text, signal);
+    return fetchText(endpoint, headers, applyCustomBody(shaped(body), assistant, modelItem), providerItem, extractGeminiCandidateText, signal);
   }
   if (providerItem.type === "claude") {
-    headers["x-api-key"] = providerItem.apiKey;
+    // 订阅供应商(Kimi/Claude):oauth 轨已在 credentialHeaders 注入 Authorization: Bearer;
+    // apiKey 轨保持 x-api-key。互斥,不双发。
+    if (providerItem.authMode !== "oauth") headers["x-api-key"] = providerItem.apiKey;
     headers["anthropic-version"] = "2023-06-01";
+    const claudeMaxTokens =
+      maxTokens != null
+        ? internalOutputCap(modelsDevCache, providerItem, modelItem.modelId, maxTokens)
+        : requiredOutputCap(modelsDevCache, providerItem, modelItem.modelId, null);
+    const claudeSpec = resolveModelSpec(modelsDevCache, providerItem, modelItem);
+    const claudeReasoning = reasoningLevel
+      ? encodeReasoningPayload(claudeSpec, reasoningLevel, { maxTokens: claudeMaxTokens })
+      : null;
+    const allowClaudeSampling = claudeReasoning
+      ? isSamplingAllowedForSpec(claudeSpec, reasoningLevel)
+      : claudeSpec.sampling !== "never";
     body = {
       model: selectedModel,
-      // Anthropic 协议 max_tokens 必填。两种来源分开处理:调用方给了 maxTokens 的
-      // (提示词优化 4096)那是**我们的**任务预算,须收进模型真实上限(internalOutputCap);
-      // 没给的(标题/建议/翻译/压缩)走与主生成路径同一个 requiredOutputCap 单源。
-      // 此前是 `maxTokens ?? DEFAULT_OUTPUT_TOKENS` —— 后者恒 64000,对输出上限低于
-      // 此值的模型(claude-3-haiku 4096、cohere command-r 4000)Anthropic 直接 400,
-      // 与本次 1210 报障同类,只是触发面在辅助任务、更难被注意到。
-      max_tokens:
-        maxTokens != null
-          ? internalOutputCap(modelsDevCache, providerItem, modelItem.modelId, maxTokens)
-          : requiredOutputCap(modelsDevCache, providerItem, modelItem.modelId, null),
+      max_tokens: claudeMaxTokens,
       messages: [{ role: "user", content: prompt }],
       stream,
-      ...(options.temperature != null && (!reasoningLevel || !reasoningEnabled(reasoningLevel)) ? { temperature: options.temperature } : {}),
-      // 与主路径一致：thinking + output_config，DeepSeek 走 Claude 格式时 display:"raw"
-      ...(reasoningLevel ? claudeThinkingPayload(modelItem, reasoningLevel) : {}),
+      ...(options.temperature != null && allowClaudeSampling ? { temperature: options.temperature } : {}),
+      ...(claudeReasoning ? claudeReasoning.payload : {}),
     };
     if (stream) {
       try {
-        return cleanAuxiliaryText(await fetchClaudeAuxiliaryStream(endpoint, headers, applyCustomBody(body, assistant, modelItem), providerItem, pushDelta, signal));
+        return cleanAuxiliaryText(await fetchClaudeAuxiliaryStream(endpoint, headers, applyCustomBody(shaped(body), assistant, modelItem), providerItem, pushDelta, signal));
       } catch {
         body.stream = false;
       }
     }
-    return fetchText(endpoint, headers, applyCustomBody(body, assistant, modelItem), providerItem, (raw) => raw.content?.map((item: { text?: string }) => item.text ?? "").join("\n"), signal);
+    return fetchText(endpoint, headers, applyCustomBody(shaped(body), assistant, modelItem), providerItem, (raw) => raw.content?.map((item: { text?: string }) => item.text ?? "").join("\n"), signal);
   }
-  headers.Authorization = `Bearer ${providerItem.apiKey}`;
+  if (providerItem.authMode !== "oauth") headers.Authorization = `Bearer ${providerItem.apiKey}`;
+  const openAiSpec = resolveModelSpec(modelsDevCache, providerItem, modelItem);
+  const allowOpenAiSampling = reasoningLevel
+    ? isSamplingAllowedForSpec(openAiSpec, reasoningLevel)
+    : openAiSpec.sampling !== "never";
+  const respReasoning =
+    providerItem.useResponseApi && reasoningLevel
+      ? responseApiReasoningForProvider(providerItem, modelItem, reasoningLevel)
+      : undefined;
   body = providerItem.useResponseApi
     ? {
         model: selectedModel,
@@ -203,9 +266,9 @@ export async function fetchAuxiliaryText(modelId: string, prompt: string, kind: 
         stream,
         store: false,
         ...(maxTokens != null ? { max_output_tokens: maxTokens } : {}),
-        ...(reasoningLevel && supportsAbility(modelItem, "REASONING")
-          ? { reasoning: { summary: "auto", ...(reasoningLevelNormalized(reasoningLevel) !== "auto" ? { effort: reasoningLevelNormalized(reasoningLevel) === "off" ? "none" : reasoningLevelNormalized(reasoningLevel) } : {}) } }
-          : {}),
+        ...(options.temperature != null && allowOpenAiSampling ? { temperature: options.temperature } : {}),
+        ...(options.topP != null && allowOpenAiSampling ? { top_p: options.topP } : {}),
+        ...(respReasoning ? { reasoning: respReasoning } : {}),
       }
     : {
         model: selectedModel,
@@ -213,47 +276,96 @@ export async function fetchAuxiliaryText(modelId: string, prompt: string, kind: 
         stream,
         // 上限字段名走统一请求方言（model-providers/request-dialect），与主生成路径一致。
         ...(maxTokens != null ? { [openAiMaxTokensField(hostOfProvider(providerItem))]: maxTokens } : {}),
-        ...(options.temperature != null && isModelAllowTemperature(modelItem) ? { temperature: options.temperature } : {}),
-        ...(options.topP != null && isModelAllowTemperature(modelItem) ? { top_p: options.topP } : {}),
+        ...(options.temperature != null && allowOpenAiSampling ? { temperature: options.temperature } : {}),
+        ...(options.topP != null && allowOpenAiSampling ? { top_p: options.topP } : {}),
         ...auxiliaryReasoningPayloadForProvider(providerItem, modelItem, reasoningLevel),
       };
   if (stream) {
     try {
-      const text = await fetchOpenAiAuxiliaryStream(endpoint, headers, applyCustomBody(body, assistant, modelItem), providerItem, pushDelta, signal);
+      const text = await fetchOpenAiAuxiliaryStream(endpoint, headers, applyCustomBody(shaped(body), assistant, modelItem), providerItem, pushDelta, signal);
       if (!text || text === "(empty response)") throw new Error(`${kind} model returned empty response`);
       return text;
     } catch {
       body.stream = false;
     }
   }
-  const text = await fetchText(endpoint, headers, applyCustomBody(body, assistant, modelItem), providerItem, completionMessageText, signal);
+  const text = await fetchText(endpoint, headers, applyCustomBody(shaped(body), assistant, modelItem), providerItem, completionMessageText, signal);
   if (!text || text === "(empty response)") throw new Error(`${kind} model returned empty response`);
   return text;
 }
 
-function reasoningEnabled(level: string | null | undefined) {
-  return reasoningLevelNormalized(level) !== "off";
-}
-
+/** 某个模型 id 是否指向用户真实配置的模型。
+ *  纪律:AUTO 哨兵(`DEFAULT_AUTO_MODEL_ID`,出厂默认值)**不算已配置**——它的语义是
+ *  「用户没选」。旧版把它白名单放行,导致辅助任务以为有模型可用,进而落到 findModel 的
+ *  兜底(第一个供应商 + 猜一个 "auto"→gpt-4o-mini),对不提供该模型的服务商必 400。
+ *  这是「标题/建议生成失败」弹窗的根因。判否后由各调用方决定回退口径(见
+ *  resolveFastModelId / 压缩模型回退会话模型)。 */
 export function modelExists(modelId: string | null | undefined) {
-  if (!modelId) return false;
-  if (modelId === DEFAULT_AUTO_MODEL_ID || modelId === "auto") return true;
+  if (!modelId || modelId === DEFAULT_AUTO_MODEL_ID) return false;
   return state.settings.providers.some((providerItem) =>
     providerItem.models.some((modelItem) => modelItem.id === modelId || modelItem.modelId === modelId)
   );
 }
 
-async function fetchAuxiliaryOcrText(imageUrl: string) {
-  if (!modelExists(state.settings.ocrModelId)) return "";
-  const picked = findModel(state.settings.ocrModelId);
+/** 会话自身的生效模型 id(助手覆盖 > 全局默认)。 */
+export function conversationModelIdFor(conversation: Conversation): string {
+  return findAssistant(conversation.assistantId).chatModelId || state.settings.chatModelId;
+}
+
+/** 快速模型(标题/建议)的生效解析:**没配就是没配**,返回 null 让调用方整体跳过。
+ *  刻意不回退主模型——标题每会话一次尚可,建议回复每轮一次,拿主模型跑不划算;宁可
+ *  标题退成首条消息文本、建议不出,也不替用户花钱。三类"没配"归一处理:
+ *  空串(设置页选了「未设置」)/ AUTO 哨兵(出厂默认,从未选过)/ 指向已删除的模型。
+ *  关键是跳过必须**静默**:此前哨兵被 modelExists 白名单放行,辅助任务照常发请求 →
+ *  findModel 兜底猜 gpt-4o-mini → 服务商不提供必 400 → 每轮弹两条失败提示。 */
+export function resolveFastModelId(): string | null {
+  const configured = state.settings.fastModelId;
+  return modelExists(configured) ? configured : null;
+}
+
+/** 标题/建议两个后生成任务各自的生效快速模型 id(唯一裁决点):快速模型没配,或对应
+ *  子功能被用户在设置里关停(快速模型卡的 Prompt 页开关),都为 null。为 null 时调用方
+ *  走既有的「未配置」路径——标题退首条消息文本命名、建议不生成,开关关停与从未配置的
+ *  外在行为完全一致,不新增第三类状态。 */
+export function resolvePostGenerationModelIds(): { title: string | null; suggestion: string | null } {
+  const fast = resolveFastModelId();
+  return {
+    title: state.settings.titleGenerationEnabled === false ? null : fast,
+    suggestion: state.settings.enableSuggestion === false ? null : fast,
+  };
+}
+
+/** 解析场景模型中已配置的 OCR 模型 ID(未配置或指向已删模型时抛错)。 */
+export function requireOcrModelId(): string {
+  if (modelExists(state.settings.ocrModelId)) return state.settings.ocrModelId;
+  throw new Error("当前聊天模型不支持图片输入,且未配置 OCR 模型。请到「设置 → 模型 → 场景模型」为 OCR 指定一个支持视觉的模型");
+}
+
+async function ensureInlineDataUrlForOcr(rawOrDataUrl: string, signal?: AbortSignal): Promise<{ mime: string; data: string }> {
+  const inline = parseDataUrl(rawOrDataUrl);
+  if (inline) return inline;
+  if (/^https?:\/\//i.test(rawOrDataUrl)) {
+    const payload = await readReferenceImageFromUrl(rawOrDataUrl, signal);
+    return { mime: payload.mime, data: payload.bytes.toString("base64") };
+  }
+  throw new Error("无法读取待识别的图片数据");
+}
+
+async function fetchAuxiliaryOcrText(imageUrl: string, signal?: AbortSignal) {
+  const ocrModelId = requireOcrModelId();
+  const picked = findModel(ocrModelId);
   const providerItem = picked.provider;
   const modelItem = picked.model;
+  if (!supportsInputModality(modelItem, "IMAGE")) {
+    throw new Error(`当前配置的 OCR 模型 (${modelItem.displayName || modelItem.modelId}) 不支持图片输入`);
+  }
   const selectedModel = modelItem.modelId === "auto" ? "gpt-4o-mini" : modelItem.modelId;
   const prompt = state.settings.ocrPrompt || DEFAULT_OCR_PROMPT;
   const dataUrl = dataUrlForMessageUrl(imageUrl);
-  // OCR 的 2048 是我们给这个任务定的预算,不是用户的选择:收进模型真实上限,免得对
-  // 输出上限更低的模型硬发大数(见 internalOutputCap 头注)。三个协议 + assistant 共用。
   const ocrCap = internalOutputCap(modelsDevCache, providerItem, modelItem.modelId, OCR_OUTPUT_TOKENS);
+  const streamingOnly = Boolean(
+    providerItem.authMode === "oauth" && providerItem.oauth && shapingFor(providerItem.oauth.flow).streamingOnly,
+  );
   const assistant = {
     ...findAssistant(state.settings.assistantId),
     chatModelId: modelItem.id,
@@ -266,14 +378,23 @@ async function fetchAuxiliaryOcrText(imageUrl: string) {
     mcpServers: [],
     localTools: [],
   } as Assistant;
-  const headers = applyRequestHeaders({ "Content-Type": "application/json" }, assistant, providerItem, modelItem);
-  let endpoint = endpointFor(providerItem);
+  const resolvedAuth = await resolveProviderAuthForProvider(providerItem, { signal });
+  const headers = applyRequestHeaders({ "Content-Type": "application/json", ...resolvedAuth.headers }, assistant, providerItem, modelItem);
+  let endpoint = endpointFor(providerItem, resolvedAuth.baseUrl);
   let body: Record<string, any>;
+  const shaped = (draft: Record<string, any>) => {
+    if (providerItem.authMode === "oauth" && providerItem.oauth) {
+      applyShaping(providerItem.oauth.flow, headers, draft, providerItem.oauth.credential, {
+        lastMessageRole: "user",
+        hasImages: true,
+      });
+    }
+    return draft;
+  };
 
   if (providerItem.type === "google") {
-    const parsed = parseDataUrl(dataUrl);
-    if (!parsed) return "";
-    headers["x-goog-api-key"] = providerItem.apiKey;
+    const parsed = await ensureInlineDataUrlForOcr(dataUrl, signal);
+    if (providerItem.authMode !== "oauth") headers["x-goog-api-key"] = providerItem.apiKey;
     endpoint = `${providerItem.baseUrl.replace(/\/+$/, "")}/models/${selectedModel}:generateContent`;
     body = {
       contents: [{
@@ -284,17 +405,21 @@ async function fetchAuxiliaryOcrText(imageUrl: string) {
         ],
       }],
     };
-    return cleanAuxiliaryText(await fetchText(endpoint, headers, applyCustomBody(body, assistant, modelItem), providerItem, (raw) => raw.candidates?.[0]?.content?.parts?.[0]?.text));
+    if (streamingOnly) {
+      const streamEndpoint = `${providerItem.baseUrl.replace(/\/+$/, "")}/models/${selectedModel}:streamGenerateContent`;
+      return cleanAuxiliaryText(await fetchGoogleAuxiliaryStream(streamEndpoint, headers, applyCustomBody(shaped(body), assistant, modelItem), providerItem, () => {}, signal));
+    }
+    return cleanAuxiliaryText(await fetchText(endpoint, headers, applyCustomBody(shaped(body), assistant, modelItem), providerItem, extractGeminiCandidateText, signal));
   }
 
   if (providerItem.type === "claude") {
-    const parsed = parseDataUrl(dataUrl);
-    if (!parsed) return "";
-    headers["x-api-key"] = providerItem.apiKey;
+    const parsed = await ensureInlineDataUrlForOcr(dataUrl, signal);
+    if (providerItem.authMode !== "oauth") headers["x-api-key"] = providerItem.apiKey;
     headers["anthropic-version"] = "2023-06-01";
     body = {
       model: selectedModel,
       max_tokens: ocrCap,
+      ...(streamingOnly ? { stream: true } : {}),
       messages: [{
         role: "user",
         content: [
@@ -303,10 +428,16 @@ async function fetchAuxiliaryOcrText(imageUrl: string) {
         ],
       }],
     };
-    return cleanAuxiliaryText(await fetchText(endpoint, headers, applyCustomBody(body, assistant, modelItem), providerItem, (raw) => raw.content?.map((item: { text?: string }) => item.text ?? "").join("\n")));
+    if (streamingOnly) {
+      return cleanAuxiliaryText(await fetchClaudeAuxiliaryStream(endpoint, headers, applyCustomBody(shaped(body), assistant, modelItem), providerItem, () => {}, signal));
+    }
+    return cleanAuxiliaryText(await fetchText(endpoint, headers, applyCustomBody(shaped(body), assistant, modelItem), providerItem, (raw) => raw.content?.map((item: { text?: string }) => item.text ?? "").join("\n"), signal));
   }
 
-  headers.Authorization = `Bearer ${providerItem.apiKey}`;
+  if (!dataUrl.startsWith("data:") && !/^https?:\/\//i.test(dataUrl)) {
+    throw new Error("无法读取待识别的图片数据");
+  }
+  if (providerItem.authMode !== "oauth") headers.Authorization = `Bearer ${providerItem.apiKey}`;
   body = providerItem.useResponseApi
     ? {
         model: selectedModel,
@@ -317,6 +448,8 @@ async function fetchAuxiliaryOcrText(imageUrl: string) {
             { type: "input_image", image_url: dataUrl },
           ],
         }],
+        store: false,
+        ...(streamingOnly ? { stream: true } : {}),
         max_output_tokens: ocrCap,
       }
     : {
@@ -328,66 +461,113 @@ async function fetchAuxiliaryOcrText(imageUrl: string) {
             { type: "image_url", image_url: { url: dataUrl } },
           ],
         }],
-        // 上限字段名走统一请求方言（o 系官方口同样具备视觉能力，恒发 max_tokens 会 400）。
+        ...(streamingOnly ? { stream: true } : {}),
         [openAiMaxTokensField(hostOfProvider(providerItem))]: ocrCap,
-        temperature: isModelAllowTemperature(modelItem) ? 0 : undefined,
+        temperature: isModelAllowTemperature(modelItem, providerItem) ? 0 : undefined,
       };
-  return cleanAuxiliaryText(await fetchText(endpoint, headers, applyCustomBody(body, assistant, modelItem), providerItem, completionMessageText));
+  if (streamingOnly) {
+    return cleanAuxiliaryText(await fetchOpenAiAuxiliaryStream(endpoint, headers, applyCustomBody(shaped(body), assistant, modelItem), providerItem, () => {}, signal));
+  }
+  return cleanAuxiliaryText(await fetchText(endpoint, headers, applyCustomBody(shaped(body), assistant, modelItem), providerItem, completionMessageText, signal));
 }
 
-function shouldOcrForModel(modelItem: Model) {
-  return !supportsInputModality(modelItem, "IMAGE") && modelExists(state.settings.ocrModelId);
+/** 是否需要 OCR:聊天模型看不见图(inputModalities 无 IMAGE)。 */
+function needsOcrForModel(modelItem: Model) {
+  return !supportsInputModality(modelItem, "IMAGE");
 }
 
-export async function attachOcrToImageParts(parts: MessagePart[], modelItem: Model) {
-  if (!shouldOcrForModel(modelItem)) return parts;
+function stripTransientOcrStatusMeta(metadata: Record<string, any>): Record<string, any> {
+  const { ocrStatus: _status, ocrError: _error, ocrFailedModelId: _failedModel, ...rest } = metadata;
+  return rest;
+}
+
+export async function attachOcrToImageParts(
+  parts: MessagePart[],
+  modelItem: Model,
+  options: { retryFailed?: boolean; signal?: AbortSignal } = {},
+) {
+  if (!needsOcrForModel(modelItem)) return parts;
+  // 未配置 OCR 模型时绝不前置抛错或给用户图片打 failed 标记:
+  // 先放行主模型推理(若本轮调用了 generate_image 生图/改图则无需 OCR,全程静默);
+  // 若本轮未调用生图工具,再由编排层收尾时在模型回复后方挂 ocr_fallback_error 引导卡。
+  const currentOcrModelId = state.settings.ocrModelId;
+  if (!modelExists(currentOcrModelId)) {
+    let stripped = false;
+    const cleaned = parts.map((part) => {
+      if (!isRecord(part) || part.type !== "image" || !isRecord(part.metadata)) return part;
+      if (!("ocrStatus" in part.metadata) && !("ocrError" in part.metadata) && !("ocrFailedModelId" in part.metadata)) {
+        return part;
+      }
+      stripped = true;
+      return { ...part, metadata: stripTransientOcrStatusMeta(part.metadata) };
+    });
+    return stripped ? cleaned : parts;
+  }
+
+  let changed = false;
   const next = [...parts];
   for (let index = 0; index < next.length; index += 1) {
+    if (options.signal?.aborted) break;
     const part = next[index];
     if (!isRecord(part) || part.type !== "image") continue;
-    const metadata = isRecord(part.metadata) ? part.metadata : {};
-    if (String(metadata.ocrText ?? "").trim()) continue;
+    const rawMeta = isRecord(part.metadata) ? part.metadata : {};
+    if (String(rawMeta.ocrText ?? "").trim() || rawMeta.ocrDone === true) {
+      if ("ocrStatus" in rawMeta || "ocrError" in rawMeta || "ocrFailedModelId" in rawMeta) {
+        next[index] = { ...part, metadata: stripTransientOcrStatusMeta(rawMeta) };
+        changed = true;
+      }
+      continue;
+    }
+    const failedWithSameModel =
+      typeof rawMeta.ocrError === "string" &&
+      rawMeta.ocrError.trim().length > 0 &&
+      (!rawMeta.ocrFailedModelId || rawMeta.ocrFailedModelId === currentOcrModelId);
+    if (!options.retryFailed && failedWithSameModel) {
+      continue;
+    }
     const url = String(part.url ?? "");
     if (!url) continue;
+    const cleanMeta = stripTransientOcrStatusMeta(rawMeta);
     try {
-      const ocrText = await fetchAuxiliaryOcrText(url);
-      if (ocrText) {
-        next[index] = { ...part, metadata: { ...metadata, ocrText, ocrStatus: "done" } };
-      }
-    } catch (err) {
+      const ocrText = await fetchAuxiliaryOcrText(url, options.signal);
       next[index] = {
         ...part,
         metadata: {
-          ...metadata,
-          ocrStatus: "failed",
-          ocrError: err instanceof Error ? err.message : String(err),
+          ...cleanMeta,
+          ...(ocrText ? { ocrText } : {}),
+          ocrDone: true,
         },
       };
-      console.warn("OCR failed:", err);
+      changed = true;
+    } catch (err) {
+      if (options.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        throw err;
+      }
+      next[index] = {
+        ...part,
+        metadata: {
+          ...cleanMeta,
+          ocrError: err instanceof Error ? err.message : String(err),
+          ocrFailedModelId: currentOcrModelId,
+        },
+      };
+      changed = true;
+      reportError("provider", "info", "OCR 识别失败", err, "ocr_failed");
     }
   }
-  return next;
+  return changed ? next : parts;
 }
 
-export function markOcrPendingParts(parts: MessagePart[], modelItem: Model) {
-  if (!shouldOcrForModel(modelItem)) return parts;
-  return parts.map((part) => {
-    if (!isRecord(part) || part.type !== "image") return part;
-    const metadata = isRecord(part.metadata) ? part.metadata : {};
-    if (String(metadata.ocrText ?? "").trim()) return part;
-    return { ...part, metadata: { ...metadata, ocrStatus: "pending" } };
-  });
-}
-
-export async function generateSuggestionsForConversation(conversation: Conversation) {
+/** 建议回复生成。modelId 必传(快速模型):未配置时调用方不该调到这里。 */
+export async function generateSuggestionsForConversation(conversation: Conversation, modelId: string) {
   const content = conversationSummary(conversation, 8);
   if (!content) return [];
   const prompt = applyPlaceholders(state.settings.suggestionPrompt || DEFAULT_SUGGESTION_PROMPT, {
     locale: localeDisplayName(),
     content: selectedConversationMessages(conversation).slice(-8).map(summaryAsText).join("\n\n"),
   });
-  const text = await fetchAuxiliaryText(state.settings.suggestionModelId, prompt, "suggestion", {
-    reasoningLevel: "off",
+  const text = await fetchAuxiliaryText(modelId, prompt, "suggestion", {
+    conversationId: conversation.id,
   });
   return uniqueStrings(
     text
@@ -473,15 +653,25 @@ export async function compressConversation(conversation: Conversation, additiona
       isAgent ? buildAgentCompactionContext(extractAgentActivity(chunk)) : "",
     ].filter(Boolean);
     const prompt = applyPlaceholders(state.settings.compressPrompt || DEFAULT_COMPRESS_PROMPT, {
-      content: chunk.map(summarize).join("\n\n"),
+      // notice 照 APP 在压缩输入里同样拆开,它的原文才会进摘要。
+      content: expandNotices(chunk).map(summarize).join("\n\n"),
       target_tokens: String(targetTokens),
       additional_context: contextSections.join("\n\n"),
       locale: localeDisplayName(),
     });
-    summaries.push(cleanAuxiliaryText(await fetchAuxiliaryText(state.settings.compressModelId || state.settings.chatModelId, prompt, "compression", {
-      stream: true,
-      signal,
-    })));
+    // 压缩模型未配置(空/AUTO 哨兵)或已被删除 → 回退会话模型。不能直接把哨兵交给
+    // findModel:它查不到就兜底"第一个供应商 + 猜 auto→gpt-4o-mini",对不提供该模型的
+    // 服务商必 400(与标题/建议同一根因)。
+    summaries.push(cleanAuxiliaryText(await fetchAuxiliaryText(
+      modelExists(state.settings.compressModelId) ? state.settings.compressModelId : conversationModelIdFor(conversation),
+      prompt,
+      "compression",
+      {
+        stream: true,
+        signal,
+        conversationId: conversation.id,
+      },
+    )));
   }
   // R7-4:落库前最后一道闸——取消后 LLM 结果作废,绝不改写会话(压缩是破坏性替换,
   // 取消语义必须硬保证)。
@@ -494,6 +684,7 @@ export async function compressConversation(conversation: Conversation, additiona
     throw new Error("会话在压缩期间发生变更,压缩结果作废,请重试");
   }
 
+  const nodesBeforeCompaction = conversation.messages;
   conversation.messages = [
     ...summaries.filter(Boolean).map((summary) => ({ id: id(), messages: [message("USER", [{ type: "text", text: summary }])], selectIndex: 0 })),
     ...messagesToKeep.map((msg) => ({ id: id(), messages: [JSON.parse(JSON.stringify(msg))], selectIndex: 0 })),
@@ -502,6 +693,8 @@ export async function compressConversation(conversation: Conversation, additiona
   conversation.chatSuggestions = [];
   conversation.updateAt = Date.now();
   persistConversation(conversation);
+  // 压缩是破坏性替换:被摘要掉的消息所引用的附件 / 生成图不再有人持有,交由单源裁决回收。
+  releaseFilesOfRemovedMessages(nodesBeforeCompaction, conversation.messages);
   broadcastConversation(conversation);
   return summaries;
 }

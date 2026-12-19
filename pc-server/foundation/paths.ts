@@ -12,7 +12,51 @@ import process from "node:process";
 export const sourceRootDir = resolve(import.meta.dir, "..", "..");
 export const executableDir = dirname(process.execPath);
 export const rootDir = existsSync(join(executableDir, "web-ui")) ? executableDir : sourceRootDir;
-export const dataDir = resolve(process.env.RIKKAHUB_PC_DATA_DIR ?? join(rootDir, "pc-data"));
+
+/**
+ * 解析默认数据目录：
+ *   1. 显式环境变量 `RIKKAHUB_PC_DATA_DIR` 最高优先（Tauri 壳已按自身策略解析后透传给 sidecar）；
+ *   2. Linux 系统包管理器只读安装目录（`/opt/...`、`/usr/...`、`/nix/store/...` 或 `RIKKAHUB_PACKAGE_MANAGED=1`）下，
+ *      程序同级 `pc-data` 普通用户无写权限，自动落入 `${XDG_DATA_HOME:-$HOME/.local/share}/rikkahub-desktop`
+ *      （同时无缝继承早期社区 deb/AUR 包已落盘的 `rikkahub-pc/pc-data` 或 `rikkahub-pc` 数据目录）；
+ *   3. 便携目录 / Windows / Docker(`/app`) 保持传统 `<rootDir>/pc-data`。
+ */
+export function resolveDefaultDataDir(
+  appRootDir: string = rootDir,
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+  pathExists: (p: string) => boolean = existsSync,
+): string {
+  const explicit = env.RIKKAHUB_PC_DATA_DIR?.trim();
+  if (explicit) return resolve(explicit);
+
+  const pkgFlag = env.RIKKAHUB_PACKAGE_MANAGED?.trim();
+  const isReadOnlySystemInstall =
+    platform === "linux" &&
+    ((Boolean(pkgFlag) && pkgFlag !== "0") ||
+      appRootDir.startsWith("/opt/") ||
+      appRootDir.startsWith("/usr/") ||
+      appRootDir.startsWith("/nix/store/"));
+
+  if (isReadOnlySystemInstall) {
+    const xdgBase =
+      env.XDG_DATA_HOME?.trim() ||
+      (env.HOME?.trim() ? `${env.HOME.trim()}/.local/share` : "");
+    if (xdgBase) {
+      const modernDir = `${xdgBase}/rikkahub-desktop`;
+      if (pathExists(`${modernDir}/state.json`)) return modernDir;
+      const legacyNested = `${xdgBase}/rikkahub-pc/pc-data`;
+      if (pathExists(`${legacyNested}/state.json`)) return legacyNested;
+      const legacyFlat = `${xdgBase}/rikkahub-pc`;
+      if (pathExists(`${legacyFlat}/state.json`)) return legacyFlat;
+      return modernDir;
+    }
+  }
+
+  return resolve(join(appRootDir, "pc-data"));
+}
+
+export const dataDir = resolveDefaultDataDir();
 
 export const filesDir = join(dataDir, "files");
 export const skillsDir = join(dataDir, "skills");
@@ -22,12 +66,23 @@ export const skillsDir = join(dataDir, "skills");
 export const workspacesDir = join(dataDir, "workspaces");
 // 用户上传的自定义字体。跟 files/skills 同级，落在 pc-data/ 下，gitignored 且应用更新不覆盖。
 export const customFontsDir = join(dataDir, "fonts");
-// pi 引擎的 agentDir（方案"客房"：近乎空置、可整目录清空、用户无感）。auth.json/models.json
-// 永不写入——模型与密钥经 ModelRuntime 内存注册注入，唯一事实源是 state.json。
-// P7 起其子目录 sessions/(jsonl 引擎记忆)已退役:启动卫生(data-dir-hygiene)会整目录
-// 清掉残留,会话上下文每轮从会话行确定性重建(pi-engine/context-encoder)。
-export const piAgentDir = join(dataDir, "pi-agent");
+// pi 引擎的数据目录(pi 的 agentDir,方案 §5.9):<数据目录>/engines/pi/。pi 驱动创建时把
+// PI_CODING_AGENT_DIR 指到这里(pi-engine/agent-dir),插件经 getAgentDir() 找自己的配置/状态文件
+// 也落在这里。auth.json/models.json 永不写入——模型与密钥经 ModelRuntime 内存注册注入,唯一事实源
+// 是 state.json;技能与全局 AGENTS.md 也不住这里(应用级资源,见 skillsDir / globalAgentsPath)。
+// 不进任何备份。旧位置 pi-agent/ 由启动卫生(data-dir-hygiene)退役删除。
+export const piAgentDir = join(dataDir, "engines", "pi");
+// 引擎宿主进程的登记(P7.2.6):每个起过的宿主进程一个 <pid>.json,主程序下次启动据此清扫上次留下的进程
+// (subprocess-engine/supervisor 的 sweepStaleEngineHosts)。不进任何备份。
+export const engineHostRecordsDir = join(dataDir, "engine-hosts");
+// 全局工作区指引(引擎中立:所有 agent 引擎共读的用户层指令文件,pi 经
+// agentsFilesOverride 虚拟文件注入原生上下文件管线,未来引擎直接 import agents/ 域同源消费)。
+export const globalAgentsPath = join(dataDir, "AGENTS.md");
 export const statePath = join(dataDir, "state.json");
+// 界面 origin 接力的落脚点记录(api/origin-relay.ts 读写):只描述「这台机器上的浏览器
+// 存储在哪」,跨机恢复带过去只会误导——绝不进任何备份(备份是 export.ts 显式组装的,
+// 不会扫到这里;改动备份逻辑时保持这一点)。
+export const uiOriginRecordPath = join(dataDir, "ui-origin.json");
 // 会话活库（SQLite，WAL）。1.2.6：会话从 state.json 迁出，改用 SQLite 增量写——流式只
 // upsert 当前在长的那个节点行，不再每 200ms 全量重写 state.json。与备份库（导出时现场
 // 生成、Android 兼容）是不同文件/表名/schema：活库 pc_conversation/pc_message_node 为 PC
@@ -46,6 +101,10 @@ export const assistantMemoryPath = join(memoryDir, "assistant_memory.json");
 export const pendingMemoryPath = join(memoryDir, "pending_memory.json");
 
 export const deviceIdPath = join(dataDir, "device-id.txt");
+
+// OAuth 登录方(如 Sign in with ChatGPT)的稳定安装标识。与 analytics 的 device-id.txt
+// 刻意分开(两个信任域不共用指纹,见 auth/flows.ts oauthDeviceId 头注)。
+export const oauthDeviceIdPath = join(dataDir, "oauth-device-id.txt");
 
 // 启动/崩溃取证黑匣子(issue 后端无声退出)。boot-trace.ts 用"启动标记→干净退出删除→
 // 崩溃残留"机制:正常用下来 logs/ 里什么都不留,只有"上次没干净退出"才残留一份遗言。

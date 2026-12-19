@@ -3,11 +3,15 @@
 // 纪律：纯搬迁自 server.ts routeApi()；settings 数据契约冻结。
 
 import { existsSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import type { Assistant, JsonValue, Provider, ProxyConfig, SearchService } from "../../foundation/types";
 import type { Settings } from "../../foundation/types/settings";
 import { getStringArray, id, isRecord } from "../../foundation/utils";
 import { RUNNING_IN_CONTAINER } from "../../foundation/platform";
+import { searchSelectionAfterDelete } from "../../foundation/search-selection";
+import { handleSetWebPassword, handleWebAuthStatus, stripAuthSecrets } from "../auth";
 import { refreshShellAvailability } from "../../workspace/runtime";
+import { enginePluginsChanged } from "../../engines/index";
 import { shellStatusPayload } from "./workspaces";
 import {
   applyEffectiveProxy,
@@ -18,27 +22,50 @@ import {
   resolveEffectiveProxy,
 } from "../../foundation/net";
 import { state } from "../../persistence/json-store";
-import { defaultAssistant } from "../../assistants/index";
-import { firstProviderModel } from "../../model-providers/index";
-import { loadModelsDev } from "../../inference-engine/providers";
+import { defaultAssistant, SECOND_DEFAULT_ASSISTANT_ID } from "../../assistants/index";
+import { pickNonRepeatingAssistantId, resolveAssistantBauhausPresets } from "../../assets/icon-rules";
+import { selectionOf, withMcpServerSelected, withMcpToolOverride, type McpSelection } from "../../assistants/extension-selection";
+import { effectiveProviderForModel, firstProviderModel, CORE_PROVIDER_IDS, companionParentIdOfProvider, isCoreProviderId, normalizeDisabledAbilities, presetIdOfProvider, providerTestModel } from "../../model-providers/index";
+import { oauthFlowFor } from "../../model-providers/auth/flows";
+import { loadModelsDev, modelsDevCache, resetModelsDevRetryCooldown } from "../../inference-engine/providers";
+import { normalizeUserContextLength } from "../../model-providers/model-limits";
+import { normalizeModelReasoningOverride } from "../../model-providers/model-spec";
+import { backfillModelCapabilities, backfillModelDisplayNames } from "../../model-providers/display-names";
 import { syncMcpServerTools } from "../../tools/mcp";
+import { normalizeMcpHeaders } from "../../tools/mcp-headers";
 import { clearMcpOAuth, completeMcpOAuth, ensureFreshMcpToken, startMcpOAuth } from "../../tools/mcp-oauth";
+import { retryMcpServerNow } from "../../tools/mcp-health";
 import { listSkills } from "../../tools/skills";
 import { testSearchService } from "../../search/index";
 import { callImageGeneration } from "../../media/image-gen";
+import { isImageCapableModel } from "../../media/image-capabilities";
 import { memoryStore } from "../../memory/index";
 import { invalidateContextSnapshots } from "../../inference-engine/context-snapshots";
 import { addLog } from "../logs";
 import { error, json, readJson, sseHeaders } from "../request";
 import { broadcastMemoryUpdate, sseFrame } from "../sse";
 import { deleteById, reorderByIds, uniqueStrings, upsertById, validateKnownJsonIds } from "../../foundation/utils";
+import { captureDeletedPosition, insertListItem, upsertOrderedById } from "../../foundation/list-insert";
 import { normalizePreferredPort, normalizeProxyConfig } from "../../foundation/net";
-import { defaultSettings } from "../../app-config/defaults";
-import { DEFAULT_COMPRESS_PROMPT, DEFAULT_OCR_PROMPT, DEFAULT_PROMPT_OPTIMIZE_PROMPT, DEFAULT_SUGGESTION_PROMPT, DEFAULT_TITLE_PROMPT, DEFAULT_TRANSLATION_PROMPT } from "../../app-config/prompts";
+import { DEFAULT_LEARNING_MODE_ID, defaultSettings } from "../../app-config/defaults";
+import { DEFAULT_ASSISTANT_ID } from "../../conversations";
+import { DEFAULT_COMPRESS_PROMPT, DEFAULT_IMAGE_GENERATION_PROMPT, DEFAULT_OCR_PROMPT, DEFAULT_PROMPT_OPTIMIZE_PROMPT, DEFAULT_SUGGESTION_PROMPT, DEFAULT_TITLE_PROMPT, DEFAULT_TRANSLATION_PROMPT } from "../../app-config/prompts";
 import { PI_COMPACTION_PROMPT } from "../../pi-engine/compaction-prompt-text";
 import { updateSettings } from "../../app-config";
 import { markProviderTestResult, providerAuthChanged } from "../../model-providers/checks";
 import { endpointFor, fetchProviderBalance, fetchProviderModels, runProviderCheck } from "../../model-providers/checks";
+import {
+  cachedUsageSnapshotOf,
+  invalidateProviderUsage,
+  listUsageSnapshots,
+  providerUsageConfigChanged,
+  recordBalanceUsage,
+  refreshProvidersUsage,
+  refreshProviderUsage,
+} from "../../model-providers/usage/executor";
+import { defaultBalanceCurrencyFor, resolveUsageCapability } from "../../model-providers/usage/probe-meta";
+import type { UsageAxis, UsageCapability } from "../../model-providers/usage/types";
+import { cancelLogin, currentLoginEvent, loginInProgress, logoutProvider, resumePrompt, shapingFor, startLogin } from "../../model-providers/auth";
 
 // 全面审查 R5-4:MCP 服务器写操作按 id 串行化。detail/sync 在 await 网络同步(秒级)
 // 期间存在并发写窗口——同 id 的第二个写请求先落地后,慢的那个整对象覆盖会吃掉它的改动
@@ -48,7 +75,7 @@ import { endpointFor, fetchProviderBalance, fetchProviderModels, runProviderChec
 // 搜索服务的鉴权/端点字段。两处消费必须共用同一集合:detail 保存时任一变更即撤销
 // testPassed(R5-3 失效规则);service/test 落章前复核当前配置与被测 body 是否仍一致
 // (飞行竞态守卫)。改这份清单 = 同时改两处语义。
-const SEARCH_SERVICE_AUTH_FIELDS = ["type", "apiKey", "url", "customUrl", "model", "username", "password", "engines"] as const;
+const SEARCH_SERVICE_AUTH_FIELDS = ["type", "apiKey", "url", "customUrl", "model", "username", "password", "engines", "mode"] as const;
 
 const mcpServerWriteQueues = new Map<string, Promise<unknown>>();
 function withMcpServerWriteLock(serverId: string, task: () => Promise<Response>): Promise<Response> {
@@ -86,7 +113,7 @@ export function buildAssistantInjectionPatch(
 }
 
 export async function handleSettingsRoutes(request: Request, url: URL, path: string): Promise<Response | null> {
-  if (path === "settings" && request.method === "GET") return json(state.settings);
+  if (path === "settings" && request.method === "GET") return json(stripAuthSecrets(state.settings));
   // 各引擎原生压缩 prompt(只读展示,设置页压缩 prompt 对话框的引擎切换标签)。
   // chat 引擎的 prompt 可编辑、走 settings.compressPrompt,不在此列;此端点只暴露
   // "引擎自带、不可编辑"的原生 prompt。数组形状留第三引擎拓展。
@@ -118,9 +145,15 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
     updateSettings({ ...state.settings, keybindings: current });
     return json({ status: "ok" });
   }
-  // 重置全部快捷键到默认(设置页"恢复默认"按钮)。
+  // 重置全部快捷键到默认(设置页「全部恢复默认」)。Enter 发送与快捷键同页,一并恢复;
+  // 一次 updateSettings 原子写入,只广播一次,前端不必发两笔请求。
   if (path === "settings/keybindings/reset" && request.method === "POST") {
-    updateSettings({ ...state.settings, keybindings: defaultSettings().keybindings });
+    const defaults = defaultSettings();
+    updateSettings({
+      ...state.settings,
+      keybindings: defaults.keybindings,
+      displaySetting: { ...state.settings.displaySetting, sendOnEnter: defaults.displaySetting.sendOnEnter },
+    });
     return json({ status: "ok" });
   }
   if (path === "settings/assistant" && request.method === "POST") {
@@ -131,18 +164,63 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
   }
   if (path === "settings/assistant/detail" && request.method === "POST") {
     const body = await readJson<Assistant>(request);
-    const assistant = { ...defaultAssistant(), ...body, id: body.id || id() };
+    let nextId = body.id;
+    if (!nextId) {
+      const presetMap = resolveAssistantBauhausPresets(state.settings.assistants.map((item) => item.id));
+      const lastId = state.settings.assistants[state.settings.assistants.length - 1]?.id;
+      const lastPreset = lastId ? presetMap.get(lastId) : undefined;
+      nextId = pickNonRepeatingAssistantId(lastPreset, id);
+    }
+    const assistant = { ...defaultAssistant(), ...body, id: nextId };
+    const defaultAssistantIds = [DEFAULT_ASSISTANT_ID, SECOND_DEFAULT_ASSISTANT_ID];
+    const { items: assistants } = upsertOrderedById(state.settings.assistants, assistant, {
+      getId: (item) => item.id,
+      anchorIds: defaultAssistantIds,
+    });
     updateSettings({
       ...state.settings,
       assistantId: assistant.id,
-      assistants: state.settings.assistants.some((item) => item.id === assistant.id)
-        ? state.settings.assistants.map((item) => (item.id === assistant.id ? assistant : item))
-        : [...state.settings.assistants, assistant],
+      assistants,
+      // 保存/重加预置助手 id → 撤销其删除墓碑(同供应商保存语义)。
+      dismissedAssistantIds: state.settings.dismissedAssistantIds.filter((item) => item !== assistant.id),
     });
     // 助手改名后刷新 assistant_memory.json 里的 assistantName 快照(§12.4-22),推前端同步。
     memoryStore.refreshAssistantNames(state.settings.assistants);
     broadcastMemoryUpdate();
-    return json({ status: "ok", assistant });
+    return json({ status: "ok", assistant, assistants });
+  }
+  // 复制助手:克隆配置(新 id、名字由前端算好序号后缀传入)+ 可选一并复制独立记忆。
+  // 一条端点做完两件事是刻意的原子性——拆两条会让"助手落库成功、记忆复制失败"留下
+  // 一个无声缺记忆的副本。克隆永远不携带 oauth 类凭据(助手无此面),头像 Image→Dummy
+  // (对齐 APP copyAssistant:引用同一图片文件的两份助手,删一份会连带删掉另一份的头像)。
+  if (path === "settings/assistant/copy" && request.method === "POST") {
+    const body = await readJson<{ id?: string; name?: string; copyMemories?: boolean }>(request);
+    const sourceIndex = state.settings.assistants.findIndex((item) => item.id === body.id);
+    const source = sourceIndex >= 0 ? state.settings.assistants[sourceIndex] : undefined;
+    if (!source) return error("Assistant not found", 404);
+    const presetMap = resolveAssistantBauhausPresets(state.settings.assistants.map((item) => item.id));
+    const avoidPresets = [
+      presetMap.get(source.id),
+      state.settings.assistants[sourceIndex + 1] ? presetMap.get(state.settings.assistants[sourceIndex + 1]!.id) : undefined,
+    ].filter((value): value is number => typeof value === "number");
+    const copied: Assistant = {
+      ...source,
+      id: pickNonRepeatingAssistantId(avoidPresets, id),
+      name: String(body.name ?? "").trim() || source.name,
+      // 头像 Image/Url→Dummy:头像图片是文件系统实体,两份助手引用同一文件,删一份连带
+      // 删文件会让另一份头像裂图(对齐 APP copyAssistant 同款处理)。
+      avatar: source.avatar?.type === "image" || source.avatar?.type === "url" ? { type: "dummy" } : source.avatar,
+    };
+    const assistants = insertListItem(state.settings.assistants, copied, {
+      getId: (item) => item.id,
+      duplicateAfterId: source.id,
+    });
+    updateSettings({
+      ...state.settings,
+      assistants,
+    });
+    if (body.copyMemories) memoryStore.copyAssistantMemories(source.id, copied.id);
+    return json({ status: "ok", assistant: copied, assistants });
   }
   const assistantDelete = path.match(/^settings\/assistant\/([^/]+)$/);
   if (assistantDelete && request.method === "DELETE") {
@@ -156,9 +234,14 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
       invalidateContextSnapshots();
       broadcastMemoryUpdate();
     }
+    // 删的是预置助手 → 记墓碑(同供应商删除;否则 mergeById 缺省补齐下次启动复活默认助手)。
+    const isPresetAssistant = defaultSettings().assistants.some((item) => item.id === idValue);
     updateSettings({
       ...state.settings,
       assistants,
+      dismissedAssistantIds: isPresetAssistant
+        ? uniqueStrings([...state.settings.dismissedAssistantIds, idValue])
+        : state.settings.dismissedAssistantIds,
       assistantId: state.settings.assistantId === idValue ? assistants[0].id : state.settings.assistantId,
     });
     return json({ status: "deleted" });
@@ -205,46 +288,12 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
       ...state.settings,
       assistants: state.settings.assistants.map((assistant) => {
         if (assistant.id !== body.assistantId) return assistant;
-        // Master-on transition for assistant-level MCP servers. Mirror the global server's
-        // behavior: when the user flips an assistant's MCP server master ON, if every tool
-        // in this server is currently disabled-by-override for THIS assistant (meaning
-        // there's no surviving user preference at the assistant scope), wipe the overrides
-        // so the freshly-enabled MCP exposes all globally-enabled tools. If even one tool
-        // override doesn't disable a tool, the user has expressed an intentional subset —
-        // leave overrides untouched.
-        const prevServers = new Set(getStringArray(assistant.mcpServers));
-        const newlyAdded: string[] = mcpServerIds.filter((sid) => !prevServers.has(sid));
-        const overrides = isRecord(assistant.mcpToolOverrides)
-          ? { ...assistant.mcpToolOverrides as Record<string, Record<string, { enable?: boolean; needsApproval?: boolean }>> }
-          : {};
-        for (const sid of newlyAdded) {
-          const globalServer = (state.settings.mcpServers as Array<Record<string, JsonValue>>).find((s) => String(s.id) === sid);
-          const globalCommon = globalServer && isRecord(globalServer.commonOptions) ? globalServer.commonOptions : null;
-          const globalTools = globalCommon && Array.isArray(globalCommon.tools) ? globalCommon.tools.filter(isRecord) : [];
-          const visibleTools = globalTools.filter((tool) => tool.enable !== false);
-          if (visibleTools.length === 0) continue;
-          const perServerOverride = overrides[sid] ?? {};
-          // Every visible tool effectively disabled by THIS assistant means the override
-          // map is the only thing standing in the way of these tools being exposed.
-          const allOverriddenOff = visibleTools.every((tool) => perServerOverride[String(tool.name ?? "")]?.enable === false);
-          if (allOverriddenOff) {
-            // Strip per-tool `enable` overrides for this server. Keep needsApproval entries —
-            // they're an independent dimension and shouldn't get wiped just because the
-            // user re-enabled the master switch.
-            const cleanedServerOverride: Record<string, { enable?: boolean; needsApproval?: boolean }> = {};
-            for (const [toolName, ov] of Object.entries(perServerOverride)) {
-              if (typeof ov?.needsApproval === "boolean") {
-                cleanedServerOverride[toolName] = { needsApproval: ov.needsApproval };
-              }
-            }
-            if (Object.keys(cleanedServerOverride).length === 0) {
-              delete overrides[sid];
-            } else {
-              overrides[sid] = cleanedServerOverride;
-            }
-          }
+        // 逐台走 withMcpServerSelected:新勾上的服务器套用「逐工具全关时重开即复活」规则。
+        let selection: McpSelection = selectionOf(assistant);
+        for (const serverId of mcpServerIds) {
+          selection = withMcpServerSelected(selection, serverId, true, state.settings.mcpServers);
         }
-        return { ...assistant, mcpServers: mcpServerIds, mcpToolOverrides: overrides };
+        return { ...assistant, mcpServers: mcpServerIds, mcpToolOverrides: selection.mcpToolOverrides };
       }),
     });
     return json({ status: "ok" });
@@ -278,43 +327,14 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
       ...state.settings,
       assistants: state.settings.assistants.map((assistant) => {
         if (assistant.id !== assistantId) return assistant;
-        const overrides = isRecord(assistant.mcpToolOverrides)
-          ? { ...assistant.mcpToolOverrides as Record<string, Record<string, { enable?: boolean; needsApproval?: boolean }>> }
-          : {};
-        const serverOverrides = isRecord(overrides[serverId])
-          ? { ...overrides[serverId] }
-          : {};
-        const next: { enable?: boolean; needsApproval?: boolean } = { ...(serverOverrides[toolName] ?? {}) };
-        if (body.enable === null) delete next.enable;
-        else if (typeof body.enable === "boolean") next.enable = body.enable;
-        if (body.needsApproval === null) delete next.needsApproval;
-        else if (typeof body.needsApproval === "boolean") next.needsApproval = body.needsApproval;
-        if (Object.keys(next).length === 0) {
-          delete serverOverrides[toolName];
-        } else {
-          serverOverrides[toolName] = next;
-        }
-        if (Object.keys(serverOverrides).length === 0) {
-          delete overrides[serverId];
-        } else {
-          overrides[serverId] = serverOverrides;
-        }
-        // Mirror the global server's "all tools off → master off" rule at the assistant
-        // scope: if every globally-enabled tool on this server is now disabled-by-override
-        // for this assistant, remove the server from assistant.mcpServers (auto master-off).
-        // This is the assistant-level counterpart of Transition 2 in settings/mcp-server/detail.
-        let mcpServers = assistant.mcpServers;
-        if (assistant.mcpServers.includes(serverId)) {
-          const globalServer = (state.settings.mcpServers as Array<Record<string, JsonValue>>).find((s) => String(s.id) === serverId);
-          const globalCommon = globalServer && isRecord(globalServer.commonOptions) ? globalServer.commonOptions : null;
-          const globalTools = globalCommon && Array.isArray(globalCommon.tools) ? globalCommon.tools.filter(isRecord) : [];
-          const visibleTools = globalTools.filter((tool) => tool.enable !== false);
-          const serverOverrideForCheck = overrides[serverId] ?? {};
-          if (visibleTools.length > 0 && visibleTools.every((tool) => serverOverrideForCheck[String(tool.name ?? "")]?.enable === false)) {
-            mcpServers = assistant.mcpServers.filter((sid) => sid !== serverId);
-          }
-        }
-        return { ...assistant, mcpServers, mcpToolOverrides: overrides };
+        const next = withMcpToolOverride(
+          selectionOf(assistant),
+          serverId,
+          toolName,
+          { enable: body.enable, needsApproval: body.needsApproval },
+          state.settings.mcpServers,
+        );
+        return { ...assistant, ...next };
       }),
     });
     return json({ status: "ok" });
@@ -342,6 +362,23 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
     });
     return json({ status: "ok" });
   }
+  // 助手的引擎插件绑定(D16):整表替换,只认插件记录里有的 id。
+  if (path === "settings/assistant/plugins" && request.method === "POST") {
+    const body = await readJson<{ assistantId?: string; pluginIds?: unknown }>(request);
+    if (!state.settings.assistants.some((assistant) => assistant.id === body.assistantId)) return error("Assistant not found", 404);
+    if (!Array.isArray(body.pluginIds)) return error("pluginIds 必须是字符串数组", 400);
+    const known = new Set((state.settings.enginePlugins ?? []).map((record) => record.id));
+    const enginePluginIds = uniqueStrings(getStringArray(body.pluginIds));
+    const unknown = enginePluginIds.find((pluginId) => !known.has(pluginId));
+    if (unknown) return error(`pluginIds contains unknown plugin: ${unknown}`, 400);
+    updateSettings({
+      ...state.settings,
+      assistants: state.settings.assistants.map((assistant) =>
+        assistant.id === body.assistantId ? { ...assistant, enginePluginIds } : assistant,
+      ),
+    });
+    return json({ status: "ok", enginePluginIds });
+  }
   if (path === "settings/assistant/skills" && request.method === "POST") {
     const body = await readJson<{ assistantId: string; enabledSkills: string[] }>(request);
     const assistantExists = state.settings.assistants.some((assistant) => assistant.id === body.assistantId);
@@ -359,7 +396,9 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
     return json({ status: "ok" });
   }
   if (path === "settings/mcp-server/detail" && request.method === "POST") {
-    const body = await readJson<Record<string, JsonValue>>(request);
+    const rawBody = await readJson<Record<string, JsonValue> & { insertAfterId?: unknown }>(request);
+    const insertAfterId = typeof rawBody.insertAfterId === "string" && rawBody.insertAfterId ? rawBody.insertAfterId : undefined;
+    const { insertAfterId: _ignoreInsertAfter, ...body } = rawBody;
     const serverId = String(body.id ?? id());
     return withMcpServerWriteLock(serverId, async () => {
       const common = isRecord(body.commonOptions) ? body.commonOptions : {};
@@ -387,7 +426,8 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
         commonOptions: {
           enable: willEnable,
           name: String(common.name ?? body.name ?? "MCP Server"),
-          headers: Array.isArray(common.headers) ? common.headers : [],
+          // 落盘统一成安卓 Pair 形状({first,second}),历史元组/键值写法在此收敛。
+          headers: normalizeMcpHeaders(common.headers) as unknown as JsonValue[],
           tools: Array.isArray(common.tools) ? common.tools : [],
           lastSyncAt: typeof common.lastSyncAt === "number" ? common.lastSyncAt : null,
           lastSyncError: String(common.lastSyncError ?? ""),
@@ -450,9 +490,16 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
       if (isRecord(server.commonOptions)) {
         server.commonOptions = { ...server.commonOptions, oauth: liveOauth() };
       }
-      const result = upsertById(state.settings.mcpServers as JsonValue[], server);
+      // 来源(插件带来的服务器,engines/plugin-mcp)只由服务端维护:取现值,不信页面回传的快照(启停镜像可能已过时)。
+      const liveSource = (state.settings.mcpServers as Array<Record<string, JsonValue>>).find((item) => String(item.id) === serverId)?.source;
+      delete server.source;
+      if (liveSource !== undefined) server.source = liveSource;
+      const result = upsertOrderedById(state.settings.mcpServers as JsonValue[], server as JsonValue, {
+        getId: (entry) => (isRecord(entry) ? String(entry.id ?? "") : ""),
+        duplicateAfterId: insertAfterId,
+      });
       updateSettings({ ...state.settings, mcpServers: result.items });
-      return json({ status: "ok", server: result.item });
+      return json({ status: "ok", server: result.item, mcpServers: result.items });
     });
   }
   const mcpDelete = path.match(/^settings\/mcp-server\/([^/]+)$/);
@@ -501,9 +548,14 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
   }
   // 专题9 MCP OAuth 2.1(对齐安卓 McpOAuthCoordinator):发起授权 → 浏览器完成 → 回调落盘。
   // 回调 redirect_uri 取自发起请求的 origin(本机回环,RFC 8252),DCR 注册与换码保持一致。
+  // 回环主机统一写成 localhost 字面量(APP #1972):部分授权服务器前置的 WAF 拦截请求体里
+  // 带 IPv4 主机的 URL,127.0.0.1 写法会让动态注册直接 403;服务端回环组占满 127.0.0.1 与
+  // ::1(issue #62),localhost 回调一样落回本进程。非回环部署(网页形态)不归一,origin 原样。
   if (path === "settings/mcp-server/oauth/start" && request.method === "POST") {
     const body = await readJson<{ serverId: string }>(request);
-    const redirectUri = `${url.origin}/api/mcp/oauth/callback`;
+    const origin = new URL(url.origin);
+    if (origin.hostname === "127.0.0.1" || origin.hostname === "[::1]") origin.hostname = "localhost";
+    const redirectUri = `${origin.origin}/api/mcp/oauth/callback`;
     try {
       const result = await startMcpOAuth(String(body.serverId ?? ""), redirectUri);
       return json(result);
@@ -518,6 +570,12 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
     } catch (err) {
       return error(err instanceof Error ? err.message : String(err), 404);
     }
+    return json({ status: "ok" });
+  }
+  // 设置页"立即重连"按钮(7.2):清失败计数并立即重探一次,绕开重连退避等待。
+  if (path === "settings/mcp-server/reconnect" && request.method === "POST") {
+    const body = await readJson<{ serverId: string }>(request);
+    retryMcpServerNow(String(body.serverId ?? ""));
     return json({ status: "ok" });
   }
   // 浏览器重定向目标(GET,无鉴权 token —— 在 api/auth.ts 白名单豁免)。state 一次性校验 +
@@ -546,7 +604,9 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } });
   }
   if (path === "settings/mode-injection/detail" && request.method === "POST") {
-    const body = await readJson<Record<string, JsonValue>>(request);
+    const rawBody = await readJson<Record<string, JsonValue> & { insertAfterId?: unknown }>(request);
+    const insertAfterId = typeof rawBody.insertAfterId === "string" && rawBody.insertAfterId ? rawBody.insertAfterId : undefined;
+    const { insertAfterId: _ignoreInsertAfter, ...body } = rawBody;
     const item = {
       type: "mode",
       enabled: true,
@@ -559,9 +619,13 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
       id: String(body.id ?? id()),
       name: String(body.name ?? "Mode Injection"),
     };
-    const result = upsertById(state.settings.modeInjections as JsonValue[], item);
+    const result = upsertOrderedById(state.settings.modeInjections as JsonValue[], item as JsonValue, {
+      getId: (entry) => (isRecord(entry) ? String(entry.id ?? "") : ""),
+      duplicateAfterId: insertAfterId,
+      anchorIds: [DEFAULT_LEARNING_MODE_ID],
+    });
     updateSettings({ ...state.settings, modeInjections: result.items });
-    return json({ status: "ok", item: result.item });
+    return json({ status: "ok", item: result.item, modeInjections: result.items });
   }
   const modeDelete = path.match(/^settings\/mode-injection\/([^/]+)$/);
   if (modeDelete && request.method === "DELETE") {
@@ -582,7 +646,9 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     return json({ status: "ok" });
   }
   if (path === "settings/lorebook/detail" && request.method === "POST") {
-    const body = await readJson<Record<string, JsonValue>>(request);
+    const rawBody = await readJson<Record<string, JsonValue> & { insertAfterId?: unknown }>(request);
+    const insertAfterId = typeof rawBody.insertAfterId === "string" && rawBody.insertAfterId ? rawBody.insertAfterId : undefined;
+    const { insertAfterId: _ignoreInsertAfter, ...body } = rawBody;
     const item = {
       enabled: true,
       description: "",
@@ -591,9 +657,12 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
       id: String(body.id ?? id()),
       name: String(body.name ?? "Lorebook"),
     };
-    const result = upsertById(state.settings.lorebooks as JsonValue[], item);
+    const result = upsertOrderedById(state.settings.lorebooks as JsonValue[], item as JsonValue, {
+      getId: (entry) => (isRecord(entry) ? String(entry.id ?? "") : ""),
+      duplicateAfterId: insertAfterId,
+    });
     updateSettings({ ...state.settings, lorebooks: result.items });
-    return json({ status: "ok", item: result.item });
+    return json({ status: "ok", item: result.item, lorebooks: result.items });
   }
   const lorebookDelete = path.match(/^settings\/lorebook\/([^/]+)$/);
   if (lorebookDelete && request.method === "DELETE") {
@@ -614,11 +683,16 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     return json({ status: "ok" });
   }
   if (path === "settings/quick-message/detail" && request.method === "POST") {
-    const body = await readJson<Record<string, JsonValue>>(request);
+    const rawBody = await readJson<Record<string, JsonValue> & { insertAfterId?: unknown }>(request);
+    const insertAfterId = typeof rawBody.insertAfterId === "string" && rawBody.insertAfterId ? rawBody.insertAfterId : undefined;
+    const { insertAfterId: _ignoreInsertAfter, ...body } = rawBody;
     const item = { title: "", content: "", ...body, id: String(body.id ?? id()) };
-    const result = upsertById(state.settings.quickMessages as JsonValue[], item);
+    const result = upsertOrderedById(state.settings.quickMessages as JsonValue[], item as JsonValue, {
+      getId: (entry) => (isRecord(entry) ? String(entry.id ?? "") : ""),
+      duplicateAfterId: insertAfterId,
+    });
     updateSettings({ ...state.settings, quickMessages: result.items });
-    return json({ status: "ok", item: result.item });
+    return json({ status: "ok", item: result.item, quickMessages: result.items });
   }
   const quickMessageDelete = path.match(/^settings\/quick-message\/([^/]+)$/);
   if (quickMessageDelete && request.method === "DELETE") {
@@ -643,6 +717,13 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     updateSettings({ ...state.settings, enableWebSearch: body.enabled });
     return json({ status: "ok" });
   }
+  if (path === "settings/image-generation/enabled" && request.method === "POST") {
+    const body = await readJson<{ enabled: boolean }>(request);
+    if (typeof body.enabled === "boolean") {
+      updateSettings({ ...state.settings, enableImageGeneration: body.enabled });
+    }
+    return json({ status: "ok" });
+  }
   if (path === "settings/search/service" && request.method === "POST") {
     const body = await readJson<{ index: number }>(request);
     updateSettings({ ...state.settings, searchServiceSelected: body.index });
@@ -661,12 +742,14 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     return json({ status: "ok" });
   }
   if (path === "settings/search/service/detail" && request.method === "POST") {
-    const body = await readJson<SearchService>(request);
+    const rawBody = await readJson<SearchService & { insertAfterId?: unknown }>(request);
+    const insertAfterId = typeof rawBody.insertAfterId === "string" && rawBody.insertAfterId ? rawBody.insertAfterId : undefined;
+    const { insertAfterId: _ignoreInsertAfter, ...body } = rawBody;
     const service: SearchService = { ...body, id: String(body.id ?? id()) };
     const services = state.settings.searchServices as SearchService[];
     const existing = services.find((item) => String(item.id) === String(service.id));
     // Invalidate testPassed when any auth/endpoint field changes. Preset types
-    // (bing_local, rikkahub) don't need testPassed gating — they always show in chat.
+    // (bing_local) don't need testPassed gating — they always show in chat.
     if (existing && existing.testPassed === true) {
       const changed = SEARCH_SERVICE_AUTH_FIELDS.some((key) => String(existing[key] ?? "") !== String(service[key] ?? ""));
       if (changed) {
@@ -677,15 +760,29 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
         service.testPassedAt = existing.testPassedAt;
       }
     }
+    const prevSelectedId = String(services[state.settings.searchServiceSelected]?.id ?? "");
+    const { items: nextServices } = upsertOrderedById(services, service, {
+      getId: (item) => String(item.id ?? ""),
+      getFamilyKey: (item) => String(item.type ?? "").trim().toLowerCase() || null,
+      duplicateAfterId: insertAfterId,
+      isAnchor: (item) => {
+        const t = String(item.type ?? "").trim().toLowerCase();
+        return t === "bing_local";
+      },
+    });
+    // 插入在原选中项之前会导致其下标右移：按原选中项 id 重算下标，确保对话正在用的搜索服务绝不漂移。
+    const nextSelectedIdx = prevSelectedId
+      ? Math.max(0, nextServices.findIndex((item) => String(item.id ?? "") === prevSelectedId))
+      : state.settings.searchServiceSelected;
     updateSettings({
       ...state.settings,
-      searchServices: existing ? services.map((item) => (String(item.id) === String(service.id) ? service : item)) : [...services, service],
-      searchServiceSelected: existing ? state.settings.searchServiceSelected : services.length,
+      searchServices: nextServices,
+      searchServiceSelected: nextSelectedIdx,
       // R1-12:手动保存/重加某 type → 撤销其删除墓碑(之后再删会重新记录)。
       dismissedSearchServiceTypes: state.settings.dismissedSearchServiceTypes
         .filter((t) => t !== String(service.type ?? "").toLowerCase()),
     });
-    return json({ status: "ok", service });
+    return json({ status: "ok", service, searchServices: nextServices, searchServiceSelected: nextSelectedIdx });
   }
   if (path === "settings/search/service/test" && request.method === "POST") {
     const body = await readJson<SearchService>(request);
@@ -731,7 +828,7 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
       dismissedSearchServiceTypes: removedType && !typeStillPresent
         ? uniqueStrings([...state.settings.dismissedSearchServiceTypes, removedType])
         : state.settings.dismissedSearchServiceTypes,
-      searchServiceSelected: Math.min(state.settings.searchServiceSelected, Math.max(0, nextServices.length - 1)),
+      searchServiceSelected: searchSelectionAfterDelete(services, state.settings.searchServiceSelected, idValue),
     });
     return json({ status: "deleted" });
   }
@@ -740,14 +837,21 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     updateSettings({
       ...state.settings,
       chatModelId: String(body.chatModelId ?? state.settings.chatModelId),
-      titleModelId: String(body.titleModelId ?? state.settings.titleModelId),
+      fastModelId: String(body.fastModelId ?? state.settings.fastModelId),
+      // 快速模型子功能开关:缺省不动现值(老前端/部分调用不回传布尔)。
+      enableSuggestion: typeof body.enableSuggestion === "boolean" ? body.enableSuggestion : state.settings.enableSuggestion,
+      titleGenerationEnabled: typeof body.titleGenerationEnabled === "boolean" ? body.titleGenerationEnabled : state.settings.titleGenerationEnabled,
       translateModeId: String(body.translateModeId ?? state.settings.translateModeId),
-      suggestionModelId: String(body.suggestionModelId ?? state.settings.suggestionModelId),
       imageGenerationModelId: String(body.imageGenerationModelId ?? state.settings.imageGenerationModelId),
+      enableImageGeneration:
+        typeof body.enableImageGeneration === "boolean"
+          ? body.enableImageGeneration
+          : state.settings.enableImageGeneration,
       ocrModelId: String(body.ocrModelId ?? state.settings.ocrModelId),
       compressModelId: String(body.compressModelId ?? state.settings.compressModelId),
       promptOptimizeModelId: String(body.promptOptimizeModelId ?? state.settings.promptOptimizeModelId ?? ""),
       promptOptimizePrompt: String(body.promptOptimizePrompt ?? state.settings.promptOptimizePrompt ?? DEFAULT_PROMPT_OPTIMIZE_PROMPT),
+      imageGenerationPrompt: String(body.imageGenerationPrompt ?? state.settings.imageGenerationPrompt ?? DEFAULT_IMAGE_GENERATION_PROMPT),
       titlePrompt: String(body.titlePrompt ?? state.settings.titlePrompt ?? DEFAULT_TITLE_PROMPT),
       translatePrompt: String(body.translatePrompt ?? state.settings.translatePrompt ?? DEFAULT_TRANSLATION_PROMPT),
       suggestionPrompt: String(body.suggestionPrompt ?? state.settings.suggestionPrompt ?? DEFAULT_SUGGESTION_PROMPT),
@@ -781,32 +885,170 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     return json({ status: "ok" });
   }
   if (path === "settings/provider" && request.method === "POST") {
-    const body = await readJson<Provider>(request);
-    updateSettings({
-      ...state.settings,
-      providers: state.settings.providers.some((item) => item.id === body.id)
-        ? state.settings.providers.map((item) => {
-          if (item.id !== body.id) return item;
-          // 全面审查 R5-3:凭据/端点字段变更即撤销"已验证"(对齐 search/service/detail 的
-          // 失效规则)——apiKey/baseUrl 都换了,旧测试结论不再成立,徽章不能继续绿着。
-          // 未变更时保持既有语义:测过一次即保留,防止无关字段编辑抖掉测试状态。
-          if (providerAuthChanged(item, body)) return { ...item, ...body, testPassed: false, testPassedAt: 0 };
+    // oauthStatus 是 stripAuthSecrets 下发给前端的派生视图,前端 draft 整对象回传时会带上它;
+    // insertAfterId 是本次插入意图元数据(右键复制);两者入口即剥,绝不落进 state。
+    const { oauthStatus: _view, insertAfterId: rawInsertAfterId, ...rawBody } = await readJson<
+      Provider & { oauthStatus?: unknown; insertAfterId?: unknown }
+    >(request);
+    // 清洗模型的 contextLength / reasoningOverride / disabledAbilities:非法或空值一律剥离,防止脏值落盘。
+    const body: Provider = {
+      ...rawBody,
+      models: Array.isArray(rawBody.models)
+        ? rawBody.models.map((m) => {
+            let next = m;
+            if ("contextLength" in next) {
+              const valid = normalizeUserContextLength(next.contextLength);
+              if (valid != null) {
+                next = valid === next.contextLength ? next : { ...next, contextLength: valid };
+              } else {
+                const { contextLength: _drop, ...rest } = next;
+                next = rest;
+              }
+            }
+            if ("reasoningOverride" in next) {
+              const validOverride = normalizeModelReasoningOverride(next.reasoningOverride);
+              if (validOverride != null) {
+                next = { ...next, reasoningOverride: validOverride };
+              } else {
+                const { reasoningOverride: _drop, ...rest } = next;
+                next = rest;
+              }
+            }
+            if ("disabledAbilities" in next) {
+              const validDisabled = normalizeDisabledAbilities(next.disabledAbilities);
+              if (validDisabled != null) {
+                next = { ...next, disabledAbilities: validDisabled };
+              } else {
+                const { disabledAbilities: _drop, ...rest } = next;
+                next = rest;
+              }
+            }
+            return next;
+          })
+        : [],
+    };
+    const insertAfterId = typeof rawInsertAfterId === "string" && rawInsertAfterId ? rawInsertAfterId : undefined;
+    const exists = state.settings.providers.some((item) => item.id === body.id);
+    let nextProviders: Provider[];
+    let nextDeletedPositions = state.settings.deletedProviderPositions ?? {};
+    let savedId = body.id;
+
+    const previousProvider = exists ? state.settings.providers.find((item) => item.id === body.id) ?? null : null;
+    if (exists) {
+      nextProviders = state.settings.providers.map((item) => {
+        if (item.id !== body.id) return item;
+        // 订阅供应商(方案 §3):前端只见 oauthStatus 安全视图,绝不会回传 credential;
+        // 若直接 {...item, ...body},body 缺 oauth 会把服务端凭证清空。这里强制保留现凭证,
+        // 登录/注销只能走 oauth/start|logout 端点(它们才是凭证写路径)。
+        const preservedOAuth = item.oauth;
+        // 订阅供应商的 authMode / oauthFlow 由服务端唯一写路径管理,前端 draft 可能滞后于 SSE 同步。
+        const preservedAuthMode = item.authMode === "oauth" ? item.authMode : body.authMode;
+        const preservedOAuthFlow = item.oauthFlow ?? body.oauthFlow;
+        const preservedPresetId = item.presetId ?? body.presetId;
+        // 全面审查 R5-3:凭据/端点字段变更即撤销"已验证"(对齐 search/service/detail 的
+        // 失效规则)——apiKey/baseUrl 都换了,旧测试结论不再成立,徽章不能继续绿着。
+        if (providerAuthChanged(item, body)) {
           return {
             ...item,
             ...body,
-            testPassed: item.testPassed === true ? true : body.testPassed,
-            testPassedAt: item.testPassed === true ? item.testPassedAt : body.testPassedAt,
+            oauth: preservedOAuth,
+            authMode: preservedAuthMode,
+            ...(preservedOAuthFlow ? { oauthFlow: preservedOAuthFlow } : {}),
+            ...(preservedPresetId ? { presetId: preservedPresetId } : {}),
+            testPassed: false,
+            testPassedAt: 0,
           };
-        })
-        : [...state.settings.providers, { ...body, id: body.id || id(), builtIn: false }],
+        }
+        return {
+          ...item,
+          ...body,
+          oauth: preservedOAuth,
+          authMode: preservedAuthMode,
+          ...(preservedOAuthFlow ? { oauthFlow: preservedOAuthFlow } : {}),
+          ...(preservedPresetId ? { presetId: preservedPresetId } : {}),
+          testPassed: item.testPassed === true ? true : body.testPassed,
+          testPassedAt: item.testPassed === true ? item.testPassedAt : body.testPassedAt,
+        };
+      });
+    } else {
+      savedId = body.id || id();
+      const inferredPresetId = presetIdOfProvider({ ...body, id: savedId });
+      const inferredFlow = body.oauthFlow ?? oauthFlowFor({ id: savedId, oauth: body.oauth, oauthFlow: body.oauthFlow })?.id;
+      const created: Provider = {
+        ...body,
+        id: savedId,
+        builtIn: inferredPresetId ? (body.builtIn ?? true) : false,
+        ...(inferredPresetId ? { presetId: inferredPresetId } : {}),
+        ...(inferredFlow ? { oauthFlow: inferredFlow } : {}),
+      };
+      const hasSameFamily = inferredPresetId
+        ? state.settings.providers.some((p) => presetIdOfProvider(p) === inferredPresetId)
+        : false;
+      const restoredPosition =
+        !insertAfterId && inferredPresetId && !hasSameFamily
+          ? nextDeletedPositions[inferredPresetId] ?? null
+          : null;
+      nextProviders = insertListItem(state.settings.providers, created, {
+        getId: (item) => item.id,
+        getFamilyKey: (item) => presetIdOfProvider(item),
+        getCompanionParentKey: (item) => companionParentIdOfProvider(item),
+        duplicateAfterId: insertAfterId,
+        restoredPosition,
+        anchorIds: CORE_PROVIDER_IDS,
+      });
+      // 删后重加归位后消费掉位置快照(后续再删会重新记录最新位置)。
+      if (restoredPosition && inferredPresetId) {
+        const { [inferredPresetId]: _consumed, ...restPositions } = nextDeletedPositions;
+        nextDeletedPositions = restPositions;
+      }
+    }
+
+    updateSettings({
+      ...state.settings,
+      providers: nextProviders,
+      deletedProviderPositions: nextDeletedPositions,
+      // 保存/重加预置 id → 撤销其删除墓碑(同搜索服务 detail 的 R1-12 语义;新增的自定义
+      // id 从未进过墓碑,filter 为天然 no-op)。
+      dismissedProviderIds: state.settings.dismissedProviderIds.filter((item) => item !== savedId),
     });
-    return json({ status: "ok" });
+    const updatedProvider = nextProviders.find((item) => item.id === savedId);
+    if (previousProvider && updatedProvider && providerUsageConfigChanged(previousProvider, updatedProvider)) {
+      invalidateProviderUsage(savedId);
+    }
+    const sanitizedProviders = stripAuthSecrets(state.settings).providers;
+    return json({
+      status: "ok",
+      provider: sanitizedProviders.find((p) => p.id === savedId),
+      providers: sanitizedProviders,
+    });
   }
   const providerDelete = path.match(/^settings\/provider\/([^/]+)$/);
   if (providerDelete && request.method === "DELETE") {
     const idValue = decodeURIComponent(providerDelete[1]);
     if (state.settings.providers.length <= 1) return error("At least one provider is required", 400);
-    updateSettings({ ...state.settings, providers: state.settings.providers.filter((item) => item.id !== idValue) });
+    const target = state.settings.providers.find((item) => item.id === idValue);
+    const remaining = state.settings.providers.filter((item) => item.id !== idValue);
+    // 删的是预置供应商且删后列表不再有该预置族的存活实例 → 记录相对位置快照,重加时精准归位。
+    let nextDeletedPositions = state.settings.deletedProviderPositions ?? {};
+    if (target) {
+      const presetKey = presetIdOfProvider(target);
+      const stillHasFamily = presetKey ? remaining.some((item) => presetIdOfProvider(item) === presetKey) : false;
+      if (presetKey && !stillHasFamily) {
+        const pos = captureDeletedPosition(state.settings.providers, idValue, (item) => item.id);
+        if (pos) nextDeletedPositions = { ...nextDeletedPositions, [presetKey]: pos };
+      }
+    }
+    // 删的是核心常驻预置 → 记墓碑,防 state-load 的缺省补齐在下次启动复活它。
+    const isCorePreset = isCoreProviderId(idValue);
+    updateSettings({
+      ...state.settings,
+      providers: remaining,
+      deletedProviderPositions: nextDeletedPositions,
+      dismissedProviderIds: isCorePreset
+        ? uniqueStrings([...state.settings.dismissedProviderIds, idValue])
+        : state.settings.dismissedProviderIds,
+    });
+    invalidateProviderUsage(idValue);
     return json({ status: "deleted" });
   }
   if (path === "settings/provider/reorder" && request.method === "POST") {
@@ -817,15 +1059,101 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     updateSettings({ ...state.settings, providers: [...ordered, ...rest] });
     return json({ status: "ok" });
   }
+  // ── 订阅供应商 OAuth(方案 §4.3)────────────────────────────────────────────
+  // 凭据写路径只在 login.ts;这里只做编排转发。凭据永不下发前端(stripAuthSecrets
+  // 剥成 oauthStatus),前端经 SSE provider_auth 事件跟踪三态进度。
+  if (path === "settings/provider/oauth/start" && request.method === "POST") {
+    const body = await readJson<{ providerId: string }>(request);
+    // startLogin 只等到尝试登记完成即返回;授权流本身在后台跑、进度与终局全走 SSE。
+    const result = await startLogin(String(body.providerId ?? ""));
+    if (!result.ok) return error(result.error, 400);
+    return json({ status: "ok" });
+  }
+  // 面板挂载/刷新后对齐:进行中的尝试把最近一帧原样给回去,前端据此恢复三态视图。
+  if (path === "settings/provider/oauth/status" && request.method === "GET") {
+    const providerId = url.searchParams.get("providerId") ?? "";
+    return json({ inProgress: loginInProgress(providerId), event: currentLoginEvent(providerId) });
+  }
+  if (path === "settings/provider/oauth/cancel" && request.method === "POST") {
+    const body = await readJson<{ providerId: string }>(request);
+    cancelLogin(String(body.providerId ?? ""));
+    return json({ status: "ok" });
+  }
+  if (path === "settings/provider/oauth/manual-code" && request.method === "POST") {
+    const body = await readJson<{ providerId: string; input: string }>(request);
+    const ok = resumePrompt(String(body.providerId ?? ""), String(body.input ?? ""));
+    if (!ok) return error("No pending prompt for this provider", 400);
+    return json({ status: "ok" });
+  }
+  if (path === "settings/provider/oauth/logout" && request.method === "POST") {
+    const body = await readJson<{ providerId: string }>(request);
+    const ok = logoutProvider(String(body.providerId ?? ""));
+    if (!ok) return error("Provider not signed in", 400);
+    return json({ status: "ok" });
+  }
   if (path === "settings/provider/balance" && request.method === "POST") {
     const body = await readJson<{ providerId: string }>(request);
     const providerItem = state.settings.providers.find((item) => item.id === body.providerId);
     if (!providerItem) return error("Provider not found", 404);
     try {
-      return json(await fetchProviderBalance(providerItem));
+      const result = await fetchProviderBalance(providerItem);
+      const numeric = Number(result.value);
+      if (Number.isFinite(numeric)) {
+        recordBalanceUsage(providerItem, numeric, result.preview, defaultBalanceCurrencyFor(providerItem));
+      }
+      return json(result);
     } catch (err) {
       return error(err instanceof Error ? err.message : String(err), 502);
     }
+  }
+  // 统一用量/余额快照通道（始终返回规范化 UsageSnapshot 五态信封：idle/ok/stale/error/unavailable，
+  // 保留 failureKind / code / retryAfterMs 与瞬时故障下的旧读数，供设置页及未来状态栏/侧栏共用）。
+  if (path === "settings/provider/usage" && request.method === "POST") {
+    const body = await readJson<{
+      providerId: string;
+      axis?: UsageAxis;
+      force?: boolean;
+      maxAgeMs?: number;
+    }>(request);
+    const providerItem = state.settings.providers.find((item) => item.id === body.providerId);
+    if (!providerItem) return error("Provider not found", 404);
+    const axis: UsageAxis = body.axis === "windows" || body.axis === "balance" ? body.axis : "all";
+    const snapshot = await refreshProviderUsage(providerItem, {
+      axis,
+      force: body.force ?? true,
+      ...(typeof body.maxAgeMs === "number" && Number.isFinite(body.maxAgeMs) ? { maxAgeMs: body.maxAgeMs } : {}),
+    });
+    return json(snapshot);
+  }
+  if (path === "settings/provider/usage" && request.method === "GET") {
+    const providerId = url.searchParams.get("providerId") ?? "";
+    if (!providerId) return error("providerId is required", 400);
+    return json(cachedUsageSnapshotOf(providerId));
+  }
+  // 批量快照与能力预解析（未来状态栏/侧栏首帧水合单次请求拿全，避免 N 次串行 GET）。
+  if (path === "settings/providers/usage" && request.method === "GET") {
+    const capabilities: Record<string, UsageCapability> = {};
+    for (const provider of state.settings.providers) {
+      capabilities[provider.id] = resolveUsageCapability(provider);
+    }
+    return json({
+      snapshots: listUsageSnapshots(state.settings.providers),
+      capabilities,
+    });
+  }
+  if (path === "settings/providers/usage/refresh" && request.method === "POST") {
+    const body = await readJson<{ providerIds?: string[]; force?: boolean; maxAgeMs?: number }>(request).catch(
+      () => ({}) as { providerIds?: string[]; force?: boolean; maxAgeMs?: number },
+    );
+    const filterSet = Array.isArray(body.providerIds) ? new Set(body.providerIds.map(String)) : null;
+    const targets = filterSet
+      ? state.settings.providers.filter((item) => filterSet.has(item.id))
+      : state.settings.providers.filter((item) => item.enabled);
+    const snapshots = await refreshProvidersUsage(targets, {
+      force: body.force ?? false,
+      ...(typeof body.maxAgeMs === "number" && Number.isFinite(body.maxAgeMs) ? { maxAgeMs: body.maxAgeMs } : {}),
+    });
+    return json({ snapshots });
   }
   if (path === "settings/provider/test" && request.method === "POST") {
     const body = await readJson<{ providerId: string; modelId?: string }>(request);
@@ -834,13 +1162,31 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     try {
       const result = await fetchProviderModels(providerItem);
       const selectedModel = firstProviderModel(providerItem, body.modelId, result.models);
+      const effectiveProvider = effectiveProviderForModel(
+        providerItem,
+        providerTestModel(providerItem, selectedModel, result.models),
+      );
+      const isStreamingOnly =
+        effectiveProvider.authMode === "oauth" &&
+        effectiveProvider.oauth != null &&
+        shapingFor(effectiveProvider.oauth.flow).streamingOnly === true;
       const checks = [];
       for (const mode of ["non_stream", "stream", "tools"] as const) {
+        if (isStreamingOnly && mode === "non_stream") {
+          checks.push({
+            mode,
+            ok: true,
+            status: 200,
+            endpoint: endpointFor(effectiveProvider),
+            preview: "该订阅通道仅开放 SSE 流式端点，非流式调用已自动转为流式收集。",
+          });
+          continue;
+        }
         checks.push(await runProviderCheck(providerItem, mode, selectedModel, result.models).catch((err) => ({
           mode,
           ok: false,
           status: 0,
-          endpoint: endpointFor(providerItem),
+          endpoint: endpointFor(effectiveProvider),
           preview: friendlyRequestError(err, state.settings.proxyConfig),
         })));
       }
@@ -848,7 +1194,7 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
       return json({
         status: "ok",
         endpoint: result.endpoint,
-        responseApiEndpoint: endpointFor(providerItem),
+        responseApiEndpoint: endpointFor(effectiveProvider),
         testModelId: selectedModel,
         modelCount: result.models.length,
         models: result.models.slice(0, 20),
@@ -866,14 +1212,20 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     if (!providerItem) return error("Provider not found", 404);
     const requestedModelId = String(body.modelId ?? "").trim();
     const modelItem = (providerItem.models ?? []).find((item) => item.modelId === requestedModelId)
-      ?? (providerItem.models ?? []).find((item) => (item.type as string) === "IMAGE")
+      ?? (providerItem.models ?? []).find((item) => isImageCapableModel(item, providerItem))
       ?? null;
     if (!modelItem) return error("No image model available for this provider", 400);
     // 4-4:显式 modelId 覆盖复用生图管线;此前临时改写全局 imageGenerationModelId
     // 再 finally 还原,测试期间的真实生图/并发的另一个测试会读到被测模型(多标签页下必现)。
     try {
       const prompt = String(body.prompt ?? "A red apple on a white background").trim() || "A red apple on a white background";
-      const images = await callImageGeneration({ prompt, numberOfImages: 1, aspectRatio: "square", overrideModelUuid: modelItem.id });
+      const images = await callImageGeneration({
+        prompt,
+        numberOfImages: 1,
+        aspectRatio: "square",
+        overrideModelUuid: modelItem.id,
+        ephemeralTest: true,
+      });
       const generated = images[0];
       if (!generated) return error("Image generation returned no images", 502);
       return json({
@@ -898,9 +1250,17 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
           send("progress", { message: "正在读取模型列表..." });
           const result = await fetchProviderModels(providerItem);
           const selectedModel = firstProviderModel(providerItem, body.modelId, result.models);
+          const effectiveProvider = effectiveProviderForModel(
+            providerItem,
+            providerTestModel(providerItem, selectedModel, result.models),
+          );
+          const isStreamingOnly =
+            effectiveProvider.authMode === "oauth" &&
+            effectiveProvider.oauth != null &&
+            shapingFor(effectiveProvider.oauth.flow).streamingOnly === true;
           send("models", {
             endpoint: result.endpoint,
-            responseApiEndpoint: endpointFor(providerItem),
+            responseApiEndpoint: endpointFor(effectiveProvider),
             testModelId: selectedModel,
             modelCount: result.models.length,
             models: result.models.slice(0, 20),
@@ -909,11 +1269,23 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
           const checks = [];
           for (const mode of ["non_stream", "stream", "tools"] as const) {
             send("progress", { message: `正在测试 ${mode}...` });
+            if (isStreamingOnly && mode === "non_stream") {
+              const skippedCheck = {
+                mode,
+                ok: true,
+                status: 200,
+                endpoint: endpointFor(effectiveProvider),
+                preview: "该订阅通道仅开放 SSE 流式端点，非流式调用已自动转为流式收集。",
+              };
+              checks.push(skippedCheck);
+              send("check", skippedCheck);
+              continue;
+            }
             const check = await runProviderCheck(providerItem, mode, selectedModel, result.models).catch((err) => ({
               mode,
               ok: false,
               status: 0,
-              endpoint: endpointFor(providerItem),
+              endpoint: endpointFor(effectiveProvider),
               preview: friendlyRequestError(err, state.settings.proxyConfig),
             }));
             checks.push(check);
@@ -923,7 +1295,7 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
           send("done", {
             status: "ok",
             endpoint: result.endpoint,
-            responseApiEndpoint: endpointFor(providerItem),
+            responseApiEndpoint: endpointFor(effectiveProvider),
             testModelId: selectedModel,
             modelCount: result.models.length,
             models: result.models.slice(0, 20),
@@ -944,8 +1316,13 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     const providerItem = state.settings.providers.find((item) => item.id === body.providerId);
     if (!providerItem) return error("Provider not found", 404);
     // 用户主动获取模型列表——大概率是想试新模型。顺带刷新 models.dev 缓存,让新模型
-    // 的 context 上限立即可用(不用等每日 TTL)。fire-and-forget,不阻塞模型列表返回。
-    void loadModelsDev(true);
+    // 的 context 上限与官方显示名立即可用(不用等每日 TTL)。fire-and-forget 列表返回
+    // 不被阻塞;刷新完成后回填未认领行,前端经 SSE 静默收到规整名(第一帧已由渲染层
+    // 启发式兜底,此处是权威真值落地)。
+    void loadModelsDev(true).then(() => {
+      backfillModelDisplayNames(modelsDevCache);
+      backfillModelCapabilities(modelsDevCache);
+    });
     try {
       const result = await fetchProviderModels(providerItem);
       if (body.save) {
@@ -972,10 +1349,25 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
         { status: 400 },
       );
     }
-    const proxyConfig = normalizeProxyConfig(body);
+    // 字段级合并:代理页与「端口与请求」页各只提交自己的字段(代理五项 / UA),两页先后保存
+    // 不会拿旧值互相覆盖。要清空某字段须显式发 ""(不发 = 保留原值)。
+    const proxyConfig = normalizeProxyConfig({
+      ...state.settings.proxyConfig,
+      ...(body && typeof body === "object" ? body : {}),
+    });
     updateSettings({ ...state.settings, proxyConfig });
     applyEffectiveProxy(state.settings.proxyConfig);
+    resetModelsDevRetryCooldown();
     return json({ status: "ok", config: proxyConfig, ...proxyStatusPayload(state.settings.proxyConfig) });
+  }
+  if (path === "web-auth/status" && request.method === "GET") {
+    // 只回布尔(enabled/configured/lockedByDeployment),不含哈希。供暴露横幅与设置页状态卡。
+    return handleWebAuthStatus();
+  }
+  if (path === "settings/web-password" && request.method === "POST") {
+    // 访问密码设/改/清(P1)。鉴权在 handler 内:部署者锁定(argv/env)→ 拒;已设密码 →
+    // 验 currentPassword;容器首设(无密码)→ 放行。改/清令旧 token 全失效。
+    return await handleSetWebPassword(request);
   }
   if (path === "settings/port" && request.method === "POST") {
     // D6(复查):容器内端口固定且启动时跳过该设置——静默接受会给用户"改了会生效"的
@@ -1016,9 +1408,22 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     refreshShellAvailability();
     return json({ status: "ok", shellPath, shell: shellStatusPayload() });
   }
+  // 开发者字段(P5a,无界面):工作区引擎插件的本机位置清单。整表替换;每项须是存在的绝对路径。
+  if (path === "settings/dev/pi-plugin-paths" && request.method === "POST") {
+    const body = await readJson<{ paths?: unknown }>(request).catch(() => ({}) as { paths?: unknown });
+    if (!Array.isArray(body?.paths)) return error("paths 必须是字符串数组", 400);
+    const paths = uniqueStrings(getStringArray(body.paths));
+    for (const item of paths) {
+      if (!isAbsolute(item)) return error(`插件路径必须是绝对路径: ${item}`, 400);
+      if (!existsSync(item)) return error(`路径不存在: ${item}`, 400);
+    }
+    updateSettings({ ...state.settings, devPiPluginPaths: paths });
+    // 改了插件:引擎宿主进程因连续失败停止重启的允许再起;在跑的那个空下来就换掉
+    enginePluginsChanged();
+    return json({ status: "ok", paths });
+  }
   if (path === "settings/proxy/detect" && request.method === "POST") {
-    // R1-7:探测函数已异步化;detectSystemProxy 按平台分发(Windows 注册表 / GNOME
-    // gsettings),此前只探 Windows,Linux 桌面点"检测"永远返回空。
+    // detectSystemProxy 按平台读 Windows 注册表 / GNOME gsettings,在探测线程里跑(foundation/system-proxy-probe.ts)。
     const detected = await detectSystemProxy();
     // 专题10-②:常规系统代理未检出时补测 PAC。只配了 PAC 的用户此前得到"未检测到系统
     // 代理"且毫无线索;现在前端据此提示去代理工具查 HTTP 端口手动填写。检出常规代理时

@@ -7,7 +7,7 @@ import type { Assistant, JsonValue, Message, Provider, ApiMessage, ClaudeStreamR
 import { id, isRecord, reasoningFromParts, safeJsonParse, visibleReasoningFromMessage, visibleTextFromMessage } from "../foundation/utils";
 import { MODELS_DEV_CACHE_PATH } from "../foundation/paths";
 import { fetchWithTimeout, readWithIdleTimeout } from "../foundation/net";
-import { initialApprovalState, toolNeedsApproval } from "../tools/approval";
+import { decideAppToolPermission } from "../tools/approval";
 import { toolArgumentsJson, toolExecutionErrorPayload, toolResultTextForApi } from "../tools/format";
 import {
   claudeBlocksFromUiParts,
@@ -16,10 +16,21 @@ import { ensureReasoningPart, finishReasoningParts, normalizeGeneratedImageUrl }
 import type { StreamHooksWithSink, ToolCall, ToolResult } from "./events";
 import {
   findModel,
-  jsonBody,
   textBody,
 } from "../model-providers";
 import { contextWindowFor } from "../model-providers/model-limits";
+import {
+  resolveModelSpec,
+  setActiveModelsCatalog,
+  withReasoningParamFallback,
+} from "../model-providers/model-spec";
+import { fetchClaudeMessagesWithBearerFallback } from "../model-providers/claude-auth";
+
+const llmFetch = withReasoningParamFallback();
+const llmFetchWithTimeout = withReasoningParamFallback((input, init) =>
+  fetchWithTimeout(String(input), init as Parameters<typeof fetchWithTimeout>[1]),
+) as unknown as typeof fetchWithTimeout;
+import { capturePassiveProviderUsageHeaders } from "../model-providers/usage/passive-headers";
 import { addLog } from "../api/logs";
 import { touchStream } from "../api/sse";
 import { MAX_TOOL_STEPS, mergeTokenUsage, runStreamingToolLoop, toolCallContext, STREAM_IDLE_TIMEOUT_MS, type ProviderRoundAdapter, type NormalizedToolCall } from "./tool-loop";
@@ -54,18 +65,48 @@ export function upstreamHttpError(providerItem: Provider, url: string, status: n
 // 策略参考 opencode 的 models-dev.ts:磁盘缓存 + 原子写(tmp→rename)+ 失败用旧缓存。
 const MODELS_DEV_URL = "https://models.dev/api.json";
 const MODELS_DEV_TTL_MS = 24 * 60 * 60 * 1000; // 1 天
+// 离线/无代理拉取失败后的冷却窗口:不再把 `{}` 永久锁死在内存,冷却后或用户切代理/强刷可重试。
+const MODELS_DEV_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
 // 6-2:辅助流(标题/翻译/建议/压缩)总时长硬上限。任务输出可长(压缩长会话分钟级),
 // 给 10 分钟余量——目的只是防上游黑洞导致 promise 永挂,不是节奏控制。
 const AUX_STREAM_TIMEOUT_MS = 600_000;
 export let modelsDevCache: Record<string, any> | null = null;
 let modelsDevLoading: Promise<void> | null = null;
+let modelsDevLastFailedAt = 0;
 
-// 启动时 fire-and-forget 触发(见文件末尾),之后内存命中。失败只打日志,绝不抛。
-// force=true 时跳过磁盘 TTL 检查、总是拉最新(用于"获取模型列表"等用户主动想试新模型的场景)。
+/** 代理配置变化后清除失败冷却,让后续查询可立刻重新拉取 models.dev。 */
+export function resetModelsDevRetryCooldown(): void {
+  modelsDevLastFailedAt = 0;
+}
+
+/** 启动早期（`loadState` / `normalizeState` 之前）同步从本地磁盘缓存预热 `activeModelsCatalog`：
+ *  零网络阻塞（纯本地 JSON 读取 ~10ms），保证首帧 `enrichModel` 与 `/api/model-spec` 立即可用全量目录能力；
+ *  若缓存未满 1 天 TTL 同时置好 `modelsDevCache` 让后续 `loadModelsDev()` 直接 0ms 跳过，
+ *  若已过 TTL 则保留 `modelsDevCache = null` 以便后台照常静默拉取最新目录。 */
+export function primeModelsDevFromDiskSync(): void {
+  try {
+    const stat = statSync(MODELS_DEV_CACHE_PATH);
+    const parsed = JSON.parse(readFileSync(MODELS_DEV_CACHE_PATH, "utf8")) as Record<string, any>;
+    if (!parsed || typeof parsed !== "object") return;
+    setActiveModelsCatalog(parsed);
+    if (Date.now() - stat.mtimeMs < MODELS_DEV_TTL_MS) {
+      modelsDevCache = parsed;
+      modelsDevLastFailedAt = 0;
+    }
+  } catch {
+    // 首次安装尚无磁盘缓存或缓存损坏：静默跳过，交由启动完成后的异步 loadModelsDev() 拉取并回填。
+  }
+}
+
+// 启动时 fire-and-forget 触发(见 server-main.ts),之后内存命中。失败只打日志,绝不抛。
+// SWR 语义:非强制调用只要内存已有缓存就 0ms 立即返回(哪怕后台正有 force=true 刷新在跑,
+// 绝不让用户刚点完「获取模型列表」就被 10s 网络超时卡住编辑弹窗或上下文查询)。
 export async function loadModelsDev(force = false): Promise<void> {
-  // 正在加载 → 复用(避免并发 fetch);非强制且内存已有 → 复用。
-  if (modelsDevLoading) return modelsDevLoading;
   if (!force && modelsDevCache !== null) return Promise.resolve();
+  if (modelsDevLoading) return modelsDevLoading;
+  if (!force && modelsDevLastFailedAt > 0 && Date.now() - modelsDevLastFailedAt < MODELS_DEV_RETRY_COOLDOWN_MS) {
+    return Promise.resolve();
+  }
   modelsDevLoading = (async () => {
     // 1. 磁盘缓存未过期且非强制 → 直接用(force 时跳过,总是拉最新)
     if (!force) {
@@ -73,6 +114,8 @@ export async function loadModelsDev(force = false): Promise<void> {
         const stat = statSync(MODELS_DEV_CACHE_PATH);
         if (Date.now() - stat.mtimeMs < MODELS_DEV_TTL_MS) {
           modelsDevCache = JSON.parse(readFileSync(MODELS_DEV_CACHE_PATH, "utf8"));
+          setActiveModelsCatalog(modelsDevCache);
+          modelsDevLastFailedAt = 0;
           return;
         }
       } catch {
@@ -94,15 +137,22 @@ export async function loadModelsDev(force = false): Promise<void> {
         try { unlinkSync(tmp); } catch { /* best-effort */ }
       }
       modelsDevCache = parsed;
+      setActiveModelsCatalog(modelsDevCache);
+      modelsDevLastFailedAt = 0;
     } catch (err) {
       console.warn(
-        "[models-dev] fetch failed, falling back to stale cache or empty:",
+        "[models-dev] fetch failed, falling back to stale cache or bundled catalog:",
         err instanceof Error ? err.message : err,
       );
-      try {
-        modelsDevCache = JSON.parse(readFileSync(MODELS_DEV_CACHE_PATH, "utf8"));
-      } catch {
-        modelsDevCache = {};
+      modelsDevLastFailedAt = Date.now();
+      if (modelsDevCache === null) {
+        try {
+          modelsDevCache = JSON.parse(readFileSync(MODELS_DEV_CACHE_PATH, "utf8"));
+          setActiveModelsCatalog(modelsDevCache);
+        } catch {
+          // 保持 null(不再锁死 `{}`):让 contextWindowFor 透明走 pi 内建离线目录保底,
+          // 且冷却期满或用户调整代理后可自动重试。
+        }
       }
     } finally {
       modelsDevLoading = null;
@@ -116,13 +166,13 @@ export async function loadModelsDev(force = false): Promise<void> {
 // 成为出站 max_tokens 来源后就是硬 400 的来源(2026-09-09 智谱 GLM-5.3 报障)。
 // 本文件保留 fillContextLimit —— 它是 usage 回填,依赖 findModel/modelsDevCache。
 
-// 给 message.usage 填充 contextLimit(基于 msg.modelId 查 models.dev)。cache 未加载或
+// 给 message.usage 填充 contextLimit(单源 resolveContextWindow:用户配置 > models.dev > 随包 pi 目录)。
 // 匹配不到时填 null(降级:前端只显示分子)。已填则跳过,避免重复 findModel。
 export function fillContextLimit(msg: Message) {
   if (!msg.usage || typeof msg.usage !== "object") return;
   const usage = msg.usage as Record<string, unknown>;
   if (usage.contextLimit !== undefined) return;
-  if (!msg.modelId || !modelsDevCache) {
+  if (!msg.modelId) {
     usage.contextLimit = null;
     return;
   }
@@ -131,7 +181,7 @@ export function fillContextLimit(msg: Message) {
     usage.contextLimit = null;
     return;
   }
-  usage.contextLimit = contextWindowFor(modelsDevCache, found.provider, found.model.modelId);
+  usage.contextLimit = contextWindowFor(modelsDevCache, found.provider, found.model);
 }
 
 export function appendUsageFromRaw(msg: Message | undefined, raw: any) {
@@ -168,7 +218,14 @@ export async function fetchText(
   signal?: AbortSignal,
 ) {
   const started = Date.now();
-  const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal });
+  // 日志与请求共用发出去的这份字符串:长会话的请求体随上下文变长,不为日志再序列化一遍
+  const requestText = JSON.stringify(body);
+  const { response, usedHeaders } =
+    providerItem.type === "claude"
+      ? await fetchClaudeMessagesWithBearerFallback(providerItem, headers, (effectiveHeaders) =>
+          llmFetch(url, { method: "POST", headers: effectiveHeaders, body: requestText, signal }),
+        )
+      : { response: await llmFetch(url, { method: "POST", headers, body: requestText, signal }), usedHeaders: headers };
   const rawText = await response.text();
   let raw: any = {};
   try {
@@ -185,9 +242,9 @@ export async function fetchText(
     kind: "provider:chat",
     durationMs: Date.now() - started,
     method: "POST",
-    requestHeaders: headers,
+    requestHeaders: usedHeaders,
     responseHeaders: Object.fromEntries(response.headers.entries()),
-    requestBody: jsonBody(body),
+    requestBody: requestText,
     responseBody: textBody(rawText),
     error: response.ok ? undefined : textBody(rawText),
   });
@@ -299,7 +356,7 @@ export async function readClaudeStreamingRound(
             toolCallId: String(block.id ?? ""),
             toolName: String(block.name ?? ""),
             input: "",
-            approvalState: initialApprovalState(String(block.name ?? ""), assistant, hooks.conversation),
+            approvalState: decideAppToolPermission(String(block.name ?? ""), assistant, hooks.conversation),
           });
           touchStream(hooks);
         }
@@ -308,7 +365,12 @@ export async function readClaudeStreamingRound(
         hooks.sink?.({ kind: "text_delta", text: String(block.text) });
       } else if (type === "thinking" && block.thinking) {
         thinkingOut += block.thinking;
-        hooks.sink?.({ kind: "reasoning_delta", text: String(block.thinking) });
+        const sig = typeof block.signature === "string" && block.signature ? block.signature : undefined;
+        hooks.sink?.({
+          kind: "reasoning_delta",
+          text: String(block.thinking),
+          ...(sig ? { metadata: { signature: sig } } : {}),
+        });
       }
       return;
     }
@@ -318,9 +380,13 @@ export async function readClaudeStreamingRound(
       const block = blocks.get(index) ?? {};
       if (dtype === "text_delta" && typeof delta.text === "string") {
         textOut += delta.text;
+        block.text = String(block.text ?? "") + delta.text;
+        blocks.set(index, block);
         hooks.sink?.({ kind: "text_delta", text: delta.text });
       } else if (dtype === "thinking_delta" && typeof delta.thinking === "string") {
         thinkingOut += delta.thinking;
+        block.thinking = String(block.thinking ?? "") + delta.thinking;
+        blocks.set(index, block);
         hooks.sink?.({ kind: "reasoning_delta", text: delta.thinking });
       } else if (dtype === "signature_delta" && typeof delta.signature === "string") {
         block.signature = String(block.signature ?? "") + delta.signature;
@@ -356,6 +422,18 @@ export async function readClaudeStreamingRound(
         } catch {
           block.input = block._inputBuffer;
         }
+      } else if (
+        block.type === "thinking" &&
+        typeof block.thinking === "string" &&
+        block.thinking.length > 0 &&
+        typeof block.signature === "string" &&
+        block.signature.length > 0
+      ) {
+        hooks.sink?.({
+          kind: "reasoning_delta",
+          text: "",
+          metadata: { signature: block.signature },
+        });
       }
       delete block._inputBuffer;
       blocks.set(index, block);
@@ -438,7 +516,12 @@ export async function readClaudeJsonRound(
     const type = String(block.type ?? "");
     if (type === "thinking" && typeof block.thinking === "string" && block.thinking) {
       thinkingOut += block.thinking;
-      hooks.sink?.({ kind: "reasoning_delta", text: block.thinking });
+      const sig = typeof block.signature === "string" && block.signature ? block.signature : undefined;
+      hooks.sink?.({
+        kind: "reasoning_delta",
+        text: block.thinking,
+        ...(sig ? { metadata: { signature: sig } } : {}),
+      });
     } else if (type === "text" && typeof block.text === "string" && block.text) {
       textOut += block.text;
       hooks.sink?.({ kind: "text_delta", text: block.text });
@@ -451,7 +534,7 @@ export async function readClaudeJsonRound(
         toolCallId: String(block.id ?? id()),
         toolName: name,
         input: inputJson,
-        approvalState: initialApprovalState(name, assistant, hooks.conversation, inputJson),
+        approvalState: decideAppToolPermission(name, assistant, hooks.conversation, inputJson),
       });
       touchStream(hooks);
     }
@@ -483,14 +566,20 @@ export async function streamClaudeChatWithTools(
     providerItem,
     logUrl: url,
     logHeaders: headers,
-    fetchRound: (requestBody, _round, sig, nonStream) => fetch(url, {
-      method: "POST",
-      headers: nonStream ? headers : { ...headers, Accept: "text/event-stream" },
-      body: JSON.stringify(requestBody),
-      signal: sig,
-      // 注意:无需在此传 Bun timeout 键。net.ts 的 fetch 拦截器已对所有走 globalThis.fetch
-      // 的调用统一注入 timeout:0(禁用 Bun 300s socket 空闲定时器),计时权归 headerTimeoutMs。
-    }),
+    fetchRound: (_requestBody, _round, sig, nonStream, bodyText) =>
+      fetchClaudeMessagesWithBearerFallback(
+        providerItem,
+        nonStream ? headers : { ...headers, Accept: "text/event-stream" },
+        (effectiveHeaders) =>
+          llmFetch(url, {
+            method: "POST",
+            headers: effectiveHeaders,
+            body: bodyText,
+            signal: sig,
+            // 注意:无需在此传 Bun timeout 键。net.ts 的 fetch 拦截器已对所有走 globalThis.fetch
+            // 的调用统一注入 timeout:0(禁用 Bun 300s socket 空闲定时器),计时权归 headerTimeoutMs。
+          }),
+      ).then((outcome) => outcome.response),
     // R3-1:头超时统一 600s(流式/非流式同值,用户需求 2026-08-01:非流式对齐流式——
     // 非流式响应头要等全文生成完,长思考模型 5 分钟以上很常见,300s 会误杀)。
     headerTimeoutMs: () => 600_000,
@@ -524,22 +613,36 @@ export async function streamClaudeChatWithTools(
       // tool_use entries) before sending the tool_result user turn. Strip our internal markers
       // and pass the rest through.
       const assistantBlocksForReplay = round.blocks
-        .filter((block) => block && (block.type === "text" || block.type === "thinking" || block.type === "tool_use"))
+        .filter((block) => {
+          if (!block) return false;
+          if (block.type === "tool_use" || block.type === "thinking" || block.type === "redacted_thinking") {
+            return true;
+          }
+          if (block.type === "text") {
+            return String(block.text ?? "").trim().length > 0;
+          }
+          return false;
+        })
         .map((block) => {
           if (block.type === "tool_use") {
             return { type: "tool_use", id: block.id, name: block.name, input: block.input ?? {} };
           }
           if (block.type === "thinking") {
             return block.signature
-              ? { type: "thinking", thinking: block.thinking ?? "", signature: block.signature }
-              : { type: "thinking", thinking: block.thinking ?? "" };
+              ? { type: "thinking", thinking: String(block.thinking ?? ""), signature: String(block.signature) }
+              : { type: "thinking", thinking: String(block.thinking ?? "") };
           }
-          return { type: "text", text: block.text ?? "" };
+          if (block.type === "redacted_thinking") {
+            return { type: "redacted_thinking", data: String(block.data ?? "") };
+          }
+          return { type: "text", text: String(block.text ?? "") };
         });
+      // 最终轮 steer 续采样(无工具结果)只回放 assistant 轮:Anthropic 拒收空 content 的
+      // user turn,补发文本由 appendSteeringUserTurns 自成一条 user turn。
       messages = [
         ...messages,
         { role: "assistant", content: assistantBlocksForReplay },
-        { role: "user", content: toolResultBlocks },
+        ...(toolResultBlocks.length > 0 ? [{ role: "user", content: toolResultBlocks }] : []),
       ];
       return { ...body, messages, stream: true };
     },
@@ -550,6 +653,24 @@ export async function streamClaudeChatWithTools(
     toolCardsCreatedInStream: true,
     finishReasoningOnFinal: true,
     exhaustedError: "Too many consecutive Claude tool calls without final assistant content",
+    // steering 注入(用户问题②):Claude 协议要求角色交替,上一条 encodeNextTurn 已以
+    // {role:"user", content:[tool_result...]} 收尾——补发文本并入该 user turn 的 content
+    // 末尾(块序:tool_result 块在前、text 块在后),而非另起 user turn(会被 400 拒)。
+    // 多条补发以空行并成一段文本。防御:末条不是 user turn(异常 body)时退化为追加
+    // 新 user turn,宁可协议风险也不丢消息(实际不可达——encodeNextTurn 恒以 user 收尾)。
+    appendSteeringUserTurns: (requestBody, texts) => {
+      const messagesArr = [...(Array.isArray(requestBody.messages) ? requestBody.messages : [])];
+      const last = messagesArr[messagesArr.length - 1] as { role?: string; content?: unknown } | undefined;
+      if (last && last.role === "user" && Array.isArray(last.content)) {
+        messagesArr[messagesArr.length - 1] = {
+          ...last,
+          content: [...last.content, { type: "text", text: texts.join("\n\n") }],
+        };
+      } else {
+        messagesArr.push({ role: "user", content: [{ type: "text", text: texts.join("\n\n") }] });
+      }
+      return { ...requestBody, messages: messagesArr, stream: true };
+    },
   };
   return runStreamingToolLoop(adapter, initialBody, assistant, signal, hooks);
 }
@@ -571,7 +692,12 @@ export async function fetchClaudeTextWithTools(
     // R3-4:非流式路径同样每轮首查停止。
     if (signal?.aborted) throw new DOMException("Generation stopped", "AbortError");
     const started = Date.now();
-    const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(currentBody), signal });
+    const requestText = JSON.stringify(currentBody);
+    const { response, usedHeaders } = await fetchClaudeMessagesWithBearerFallback(
+      providerItem,
+      headers,
+      (effectiveHeaders) => llmFetch(url, { method: "POST", headers: effectiveHeaders, body: requestText, signal }),
+    );
     const rawText = await response.text();
     let raw: any = {};
     try {
@@ -588,13 +714,14 @@ export async function fetchClaudeTextWithTools(
       kind: round === 0 ? "provider:chat" : "provider:chat:tool_result",
       durationMs: Date.now() - started,
       method: "POST",
-      requestHeaders: headers,
+      requestHeaders: usedHeaders,
       responseHeaders: Object.fromEntries(response.headers.entries()),
-      requestBody: jsonBody(currentBody),
+      requestBody: requestText,
       responseBody: textBody(rawText),
       error: response.ok ? undefined : textBody(rawText),
     });
     if (!response.ok) throw upstreamHttpError(providerItem, url, response.status, rawText);
+    capturePassiveProviderUsageHeaders(providerItem, response.headers);
 
     const content: JsonValue[] = Array.isArray(raw.content) ? raw.content : [];
     const text = claudeTextFromContent(content);
@@ -610,7 +737,7 @@ export async function fetchClaudeTextWithTools(
     // Same rationale as the stream path: bail out of the turn if any tool needs approval so
     // we don't end up sending an unanswered tool_use to Anthropic on the next turn.
     const hasPendingInBatch = toolUses.some((toolUse) =>
-      toolNeedsApproval(String(toolUse.name ?? ""), assistant, hooks?.conversation, JSON.stringify(isRecord(toolUse.input) ? toolUse.input : {})),
+      decideAppToolPermission(String(toolUse.name ?? ""), assistant, hooks?.conversation, JSON.stringify(isRecord(toolUse.input) ? toolUse.input : {})).type === "pending",
     );
     for (const toolUse of toolUses) {
       // R3-4:停止后剩余工具不再执行。
@@ -629,7 +756,7 @@ export async function fetchClaudeTextWithTools(
         toolName: toolCall.function.name,
         input: toolCall.function.arguments,
         output: [],
-        approvalState: initialApprovalState(toolCall.function.name, assistant, hooks?.conversation, toolCall.function.arguments),
+        approvalState: decideAppToolPermission(toolCall.function.name, assistant, hooks?.conversation, toolCall.function.arguments),
       };
       if (hooks?.message) {
         finishReasoningParts(hooks.message);
@@ -753,7 +880,8 @@ function applyGoogleRoundChunk(
           toolName: name,
           input: JSON.stringify(args),
           // Gemini 函数调用整体到达，建卡即参数齐备的终局审批态
-          approvalState: initialApprovalState(name, assistant, hooks.conversation, JSON.stringify(args)),
+          approvalState: decideAppToolPermission(name, assistant, hooks.conversation, JSON.stringify(args)),
+          ...(thoughtSignature ? { metadata: { thoughtSignature } } : {}),
         });
         touchStream(hooks);
       }
@@ -870,10 +998,10 @@ export async function streamGoogleChatWithTools(
     providerItem,
     logUrl: streamUrl,
     logHeaders: headers,
-    fetchRound: (requestBody, _round, sig, nonStream) => fetch(nonStream ? jsonUrl : streamUrl, {
+    fetchRound: (_requestBody, _round, sig, nonStream, bodyText) => llmFetch(nonStream ? jsonUrl : streamUrl, {
       method: "POST",
       headers: nonStream ? headers : { ...headers, Accept: "text/event-stream" },
-      body: JSON.stringify(requestBody),
+      body: bodyText,
       signal: sig,
       // Bun timeout 由 net.ts fetch 拦截器统一注入 timeout:0(见 Claude 适配器处注释)。
     }),
@@ -902,10 +1030,12 @@ export async function streamGoogleChatWithTools(
         functionResponse: { name: call.name, response: { result: toolResultTextForApi({ output }) } },
       }));
       // Gemini 要求把模型这轮的 parts（含 functionCall）原样回放，再追加 user 的 functionResponse。
+      // 最终轮 steer 续采样(无工具结果)只回放 model 轮——空 parts 的 user turn 会被拒收,
+      // 补发文本由 appendSteeringUserTurns 自成一条 user turn。
       contents = [
         ...contents,
         { role: "model", parts: round.modelParts.length ? round.modelParts : [{ text: round.textOut }] },
-        { role: "user", parts: responseParts },
+        ...(responseParts.length > 0 ? [{ role: "user", parts: responseParts }] : []),
       ];
       return { ...body, contents };
     },
@@ -916,6 +1046,20 @@ export async function streamGoogleChatWithTools(
     toolCardsCreatedInStream: true,
     finishReasoningOnFinal: true,
     exhaustedError: "Too many consecutive Gemini tool calls without final assistant content",
+    // steering 注入(用户问题②):Gemini 无严格交替约束,补发文本并入上一条 user
+    // turn(与 functionResponse 同 turn)的 parts 末尾——与 Claude 同位的语义选择:
+    // 补发是「用户对当前任务的中途插话」,不是独立新轮。多条补发以空行并成一段。
+    appendSteeringUserTurns: (requestBody, texts) => {
+      const contentsArr = [...(Array.isArray(requestBody.contents) ? requestBody.contents : [])] as Array<{ role?: string; parts?: unknown[] }>;
+      const last = contentsArr[contentsArr.length - 1];
+      const textPart = { text: texts.join("\n\n") };
+      if (last && last.role === "user" && Array.isArray(last.parts)) {
+        contentsArr[contentsArr.length - 1] = { ...last, parts: [...last.parts, textPart] };
+      } else {
+        contentsArr.push({ role: "user", parts: [textPart] });
+      }
+      return { ...requestBody, contents: contentsArr };
+    },
   };
   return runStreamingToolLoop(adapter, initialBody, assistant, signal, hooks);
 }
@@ -938,7 +1082,12 @@ export async function fetchOpenAiText(
     // R3-4:非流式路径同样每轮首查停止。
     if (signal?.aborted) throw new DOMException("Generation stopped", "AbortError");
     const started = Date.now();
-    const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(currentBody), signal });
+    const requestText = JSON.stringify(currentBody);
+    const { response, usedHeaders } = await fetchClaudeMessagesWithBearerFallback(
+      providerItem,
+      headers,
+      (effectiveHeaders) => llmFetch(url, { method: "POST", headers: effectiveHeaders, body: requestText, signal }),
+    );
     const rawText = await response.text();
     let raw: any = {};
     try {
@@ -955,13 +1104,14 @@ export async function fetchOpenAiText(
       kind: round === 0 ? "provider:chat" : "provider:chat:tool_result",
       durationMs: Date.now() - started,
       method: "POST",
-      requestHeaders: headers,
+      requestHeaders: usedHeaders,
       responseHeaders: Object.fromEntries(response.headers.entries()),
-      requestBody: jsonBody(currentBody),
+      requestBody: requestText,
       responseBody: textBody(rawText),
       error: response.ok ? undefined : textBody(rawText),
     });
     if (!response.ok) throw upstreamHttpError(providerItem, url, response.status, rawText);
+    capturePassiveProviderUsageHeaders(providerItem, response.headers);
 
     const assistantMessage = raw.choices?.[0]?.message ?? {};
     const content = completionMessageText(raw);
@@ -974,7 +1124,7 @@ export async function fetchOpenAiText(
 
     const toolMessages = [];
     const hasPendingInBatch = toolCalls.some((toolCall: any) =>
-      toolNeedsApproval(String(toolCall?.function?.name ?? ""), assistant, hooks?.conversation, toolArgumentsJson(toolCall?.function?.arguments)),
+      decideAppToolPermission(String(toolCall?.function?.name ?? ""), assistant, hooks?.conversation, toolArgumentsJson(toolCall?.function?.arguments)).type === "pending",
     );
     const dispatchCtx = toolCallContext(hooks);
     for (const toolCall of toolCalls) {
@@ -989,7 +1139,7 @@ export async function fetchOpenAiText(
         toolName: String(toolCall.function?.name ?? ""),
         input: toolArguments,
         output: [],
-        approvalState: initialApprovalState(String(toolCall.function?.name ?? ""), assistant, hooks?.conversation, toolArguments),
+        approvalState: decideAppToolPermission(String(toolCall.function?.name ?? ""), assistant, hooks?.conversation, toolArguments),
       };
       if (hooks?.message) {
         finishReasoningParts(hooks.message);
@@ -1029,12 +1179,19 @@ export async function fetchOpenAiText(
     if (hasPendingInBatch) {
       return allContent.trim() || "";
     }
+    const replaySpec = resolveModelSpec(modelsDevCache, providerItem, String(body.model ?? ""));
+    const requireEmptyReasoning =
+      replaySpec.replay.requireEmptyReasoningOnToolCall &&
+      !(isRecord(body.thinking) && body.thinking.type === "disabled") &&
+      body.reasoning_effort !== "none" &&
+      body.enable_thinking !== false;
     messages = [
       ...messages,
       compactAssistantToolMessage(
         content,
         toolCalls,
         String(assistantMessage.reasoning_content ?? assistantMessage.reasoning ?? ""),
+        requireEmptyReasoning,
       ),
       ...toolMessages,
     ];
@@ -1367,7 +1524,7 @@ export function applyOpenAiDelta(
             toolName: callName,
             input: args,
             approvalState: assistant
-              ? initialApprovalState(callName, assistant, hooks.conversation)
+              ? decideAppToolPermission(callName, assistant, hooks.conversation)
               : { type: "auto" },
           });
         } else if (args) {
@@ -1388,7 +1545,8 @@ export async function fetchOpenAiAuxiliaryStream(
   signal?: AbortSignal,
 ) {
   const started = Date.now();
-  const response = await fetchWithTimeout(url, { method: "POST", headers: { ...headers, Accept: "text/event-stream" }, body: JSON.stringify(body), timeoutMs: AUX_STREAM_TIMEOUT_MS, signal });
+  const requestText = JSON.stringify(body);
+  const response = await llmFetchWithTimeout(url, { method: "POST", headers: { ...headers, Accept: "text/event-stream" }, body: requestText, timeoutMs: AUX_STREAM_TIMEOUT_MS, signal });
   let text = "";
   if (response.ok) {
     text = await readOpenAiStream(response, (delta) => {
@@ -1410,7 +1568,7 @@ export async function fetchOpenAiAuxiliaryStream(
     method: "POST",
     requestHeaders: headers,
     responseHeaders: Object.fromEntries(response.headers.entries()),
-    requestBody: jsonBody(body),
+    requestBody: requestText,
     responseBody: textBody(text),
     error: response.ok ? undefined : textBody(text),
   });
@@ -1427,7 +1585,19 @@ export async function fetchClaudeAuxiliaryStream(
   signal?: AbortSignal,
 ) {
   const started = Date.now();
-  const response = await fetchWithTimeout(url, { method: "POST", headers: { ...headers, Accept: "text/event-stream" }, body: JSON.stringify(body), timeoutMs: AUX_STREAM_TIMEOUT_MS, signal });
+  const requestText = JSON.stringify(body);
+  const { response, usedHeaders } = await fetchClaudeMessagesWithBearerFallback(
+    providerItem,
+    { ...headers, Accept: "text/event-stream" },
+    (effectiveHeaders) =>
+      llmFetchWithTimeout(url, {
+        method: "POST",
+        headers: effectiveHeaders,
+        body: requestText,
+        timeoutMs: AUX_STREAM_TIMEOUT_MS,
+        signal,
+      }),
+  );
   if (!response.ok) {
     const text = await response.text();
     addLog({
@@ -1439,9 +1609,9 @@ export async function fetchClaudeAuxiliaryStream(
       kind: "provider:aux:stream",
       durationMs: Date.now() - started,
       method: "POST",
-      requestHeaders: headers,
+      requestHeaders: usedHeaders,
       responseHeaders: Object.fromEntries(response.headers.entries()),
-      requestBody: jsonBody(body),
+      requestBody: requestText,
       responseBody: textBody(text),
       error: textBody(text),
     });
@@ -1459,9 +1629,9 @@ export async function fetchClaudeAuxiliaryStream(
     kind: "provider:aux:stream",
     durationMs: Date.now() - started,
     method: "POST",
-    requestHeaders: headers,
+    requestHeaders: usedHeaders,
     responseHeaders: Object.fromEntries(response.headers.entries()),
-    requestBody: jsonBody(body),
+    requestBody: requestText,
     responseBody: textBody(text),
   });
   return text.trim() || "(empty response)";
@@ -1533,7 +1703,8 @@ export async function fetchGoogleAuxiliaryStream(
   signal?: AbortSignal,
 ) {
   const started = Date.now();
-  const response = await fetchWithTimeout(url, { method: "POST", headers: { ...headers, Accept: "text/event-stream" }, body: JSON.stringify(body), timeoutMs: AUX_STREAM_TIMEOUT_MS, signal });
+  const requestText = JSON.stringify(body);
+  const response = await llmFetchWithTimeout(url, { method: "POST", headers: { ...headers, Accept: "text/event-stream" }, body: requestText, timeoutMs: AUX_STREAM_TIMEOUT_MS, signal });
   const rawText = await response.text();
   addLog({
     providerId: providerItem.id,
@@ -1546,7 +1717,7 @@ export async function fetchGoogleAuxiliaryStream(
     method: "POST",
     requestHeaders: headers,
     responseHeaders: Object.fromEntries(response.headers.entries()),
-    requestBody: jsonBody(body),
+    requestBody: requestText,
     responseBody: textBody(rawText),
     error: response.ok ? undefined : textBody(rawText),
   });
@@ -1595,13 +1766,23 @@ export function readOpenAiSseTextIntoMessage(rawText: string, hooks: StreamHooks
   return { content, reasoning };
 }
 
-export function compactAssistantToolMessage(content: string, toolCalls: any[], reasoningContent = "") {
+export function compactAssistantToolMessage(
+  content: string,
+  toolCalls: any[],
+  reasoningContent = "",
+  requireEmptyReasoning = false,
+) {
   const payload: ApiMessage = {
     role: "assistant",
     content: content || "",
-    tool_calls: toolCalls,
+    // 无工具调用的回放(最终轮 steer 续采样)不带 tool_calls 键:空数组会被严格端点按
+    // "array too short" 拒收。
+    ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
   };
-  if (reasoningContent.trim()) payload.reasoning_content = reasoningContent.trim();
+  const trimmedReasoning = reasoningContent.trim();
+  if (trimmedReasoning || (requireEmptyReasoning && toolCalls.length > 0)) {
+    payload.reasoning_content = trimmedReasoning;
+  }
   return payload;
 }
 
@@ -1782,10 +1963,10 @@ export async function fetchOpenAiTextStreaming(
     providerItem,
     logUrl: url,
     logHeaders: headers,
-    fetchRound: (requestBody, _round, sig) => fetch(url, {
+    fetchRound: (requestBody, _round, sig, _nonStream, bodyText) => llmFetch(url, {
       method: "POST",
       headers: requestBody.stream === false ? headers : { ...headers, Accept: "text/event-stream" },
-      body: JSON.stringify(requestBody),
+      body: bodyText,
       signal: sig,
       // Bun timeout 由 net.ts fetch 拦截器统一注入 timeout:0(见 Claude 适配器处注释)。
     }),
@@ -1793,6 +1974,7 @@ export async function fetchOpenAiTextStreaming(
     // 非流式从 300s 对齐流式 600s——非流式响应头要等全文生成完,长思考模型误杀风险更高)。
     headerTimeoutMs: () => 600_000,
     async readRound(response, sig) {
+      capturePassiveProviderUsageHeaders(providerItem, response.headers);
       const r = await readOpenAiResponseIntoMessage(response, hooks, sig, assistant);
       // 稀疏数组洞与无名条目过滤:Responses API 流按 output_index 建槽,function_call 与
       // web_search_call 混发时索引不连续产生 undefined 洞(gpt-5.5 + web_search 崩溃 bug);
@@ -1826,7 +2008,7 @@ export async function fetchOpenAiTextStreaming(
           toolName: call.name,
           input: call.arguments,
           output,
-          approvalState: initialApprovalState(call.name, assistant, hooks.conversation),
+          approvalState: decideAppToolPermission(call.name, assistant, hooks.conversation),
         };
         return useResponseInput
           ? { type: "function_call_output", call_id: call.id, output: toolResultTextForApi(toolPart) }
@@ -1835,14 +2017,28 @@ export async function fetchOpenAiTextStreaming(
       if (useResponseInput) {
         // 用归一化密集数组（与 toolMessages 的 call.id 同源，配对恒成立；勿用 r.toolCalls
         // 原始稀疏数组——洞会序列化成 input 的 null 项，见 responseApiToolCallItems 头注）。
-        messages = [...messages, ...responseApiToolCallItems(result.toolCalls), ...toolMessages];
+        // 最终轮 steer 续采样(无工具调用)时,本轮 assistant 正文是模型刚给出的答复,必须
+        // 作为 assistant 消息项回放——否则下一轮模型看不到自己刚说过什么,会重答。
+        const assistantItems = result.toolCalls.length === 0 && r.content ? [{ role: "assistant", content: r.content }] : [];
+        messages = [...messages, ...assistantItems, ...responseApiToolCallItems(result.toolCalls), ...toolMessages];
         return { ...body, input: messages, stream: true };
       }
+      const replaySpec = resolveModelSpec(modelsDevCache, providerItem, String(body.model ?? ""));
+      const requireEmptyReasoning =
+        replaySpec.replay.requireEmptyReasoningOnToolCall &&
+        !(isRecord(body.thinking) && body.thinking.type === "disabled") &&
+        body.reasoning_effort !== "none" &&
+        body.enable_thinking !== false;
       messages = [
         ...messages,
         // 同 responses 分支纪律:用归一化密集数组(见回放纪律节注),不规范中转跳号
         // 建槽的洞不得进 tool_calls。
-        compactAssistantToolMessage(r.content, chatToolCallsFromNormalized(result.toolCalls), r.reasoning || reasoningFromParts(hooks.message?.parts ?? [])),
+        compactAssistantToolMessage(
+          r.content,
+          chatToolCallsFromNormalized(result.toolCalls),
+          r.reasoning || reasoningFromParts(hooks.message?.parts ?? []),
+          requireEmptyReasoning,
+        ),
         ...toolMessages,
       ];
       return { ...body, messages, stream: true };
@@ -1862,6 +2058,19 @@ export async function fetchOpenAiTextStreaming(
     toolCardsCreatedInStream: false,
     finishReasoningOnFinal: false,
     exhaustedError: "Too many consecutive tool calls without final assistant content",
+    // steering 注入(用户问题②):user turn 追加进请求体消息序列。Responses 形态的
+    // input 条目用 {role:"user",content} 通用形状(官方 Responses 接受简写),chat
+    // completions 形态走 messages——两种形态都在工具结果之后,与 Codex pending_input
+    // 的排水位对齐。
+    appendSteeringUserTurns: (requestBody, texts) => {
+      const userTurns = texts.map((text) => ({ role: "user", content: text }));
+      if (useResponseInput) {
+        const input = [...(Array.isArray(requestBody.input) ? requestBody.input : []), ...userTurns];
+        return { ...requestBody, input };
+      }
+      const messagesArr = [...(Array.isArray(requestBody.messages) ? requestBody.messages : []), ...userTurns];
+      return { ...requestBody, messages: messagesArr };
+    },
     // 专题9:助手关闭"流式输出"时的整程非流式(与下方降级用同一改造)。
     makeNonStreamBody: (requestBody) => ({ ...requestBody, stream: false, stream_options: undefined }),
     nonStreamFallback: {

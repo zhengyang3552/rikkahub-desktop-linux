@@ -15,10 +15,11 @@ import { memoryStore } from "../memory";
 import { runScrapeWeb, runSearchWeb } from "../search";
 import { callMcpTool, resolveMcpToolServer } from "./mcp";
 import { ensureFreshMcpToken } from "./mcp-oauth";
+import { mcpToolFailureError } from "./mcp-health";
 import { runAskUserTool, runClipboardTool, runGetTimeInfoTool, runTextToSpeechTool } from "./local";
+import { GENERATE_IMAGE_TOOL_NAME } from "./generate-image-contract";
+import { runGenerateImageTool } from "./image-tool";
 import { readSkillBody, safeSkillFile } from "./skills";
-import { isWorkspaceToolName } from "../workspace/approval";
-import { runWorkspaceTool } from "../workspace/runtime";
 
 /** save_memory 工具执行(1.3.2)。模型只提议 content,应用按 writeStrategy 决定落地方式:
  *  - always_assistant + 助手层启用 → 直接存助手层
@@ -80,9 +81,8 @@ export async function executeToolCall(
     throw new Error(`Invalid tool arguments JSON for ${name}: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (name === "save_memory") return runSaveMemoryTool(assistant, args, context);
-  // 工作区工具（pi 移植层）：会话必须绑定工作区，守卫链在 runtime 内（同 search_web
-  // 关闭后拒执的语义：历史残留调用招拒绝文案回灌模型）。
-  if (isWorkspaceToolName(name)) return runWorkspaceTool(name, args, context);
+  // 工作区工具(read / bash 等)不在这里:它们由工作区引擎自带,聊天引擎从不声明。历史残留调用落到
+  // 末尾的 Unknown tool,错误文案回灌模型(与关掉的工具同一语义)。
   // 联网搜索是可关闭的工具(全局 enableWebSearch 开关)。关闭后,tools 数组里不再声明
   // search_web,但历史消息里残留的 search tool_call 仍会诱导模型再次调用——而本函数原本
   // 无条件执行真搜索,造成"关了搜索 AI 照样搜"的 bug。加守卫与 use_skill(6266) /
@@ -108,6 +108,17 @@ export async function executeToolCall(
   if (name === "get_time_info") return runGetTimeInfoTool();
   if (name === "clipboard_tool") return runClipboardTool(args);
   if (name === "text_to_speech") return runTextToSpeechTool(args);
+  if (name === GENERATE_IMAGE_TOOL_NAME) {
+    if (state.settings.enableImageGeneration === false) {
+      throw new Error(
+        "Image generation is currently disabled. Stop calling generate_image and respond directly in text or code.",
+      );
+    }
+    return runGenerateImageTool(args, assistant, {
+      ...context,
+      toolCallId: typeof toolCall.id === "string" ? toolCall.id : undefined,
+    });
+  }
   if (name === "ask_user") return runAskUserTool(args);
   if (name === "use_skill") {
     const skillName = String(args.name ?? "").trim();
@@ -130,7 +141,16 @@ export async function executeToolCall(
     // state,后续取 state.settings.mcpServers 即最新。
     const target = resolveMcpToolServer(assistant, name, state.settings.mcpServers);
     if (target) await ensureFreshMcpToken(target.server);
-    return callMcpTool(assistant, name, args, state.settings.mcpServers, addLog);
+    try {
+      return await callMcpTool(assistant, name, args, state.settings.mcpServers, addLog);
+    } catch (err) {
+      // 决策④(7.2):MCP 失败把开发者向报错升级为机器可读的【结构化诊断】再回灌——模型靠
+      // kind/retryable/action 一眼分清"可自救(重试/换工具)"还是"不可自救(告知用户)",
+      // 不再对授权过期等救不活的故障死磕烧轮次。原始 exception 保留在 cause 尾部备查。
+      // 错误仍走 toolExecutionErrorPayload 的 {error} 字符串契约,只是内容换成诊断文本——
+      // 契约零变更,UI 失败卡与消息回放层不受影响。诊断抛出的同时喂给 Supervisor 记账。
+      throw mcpToolFailureError(target?.server ?? null, name, err);
+    }
   }
   throw new Error(`Unknown tool: ${name}`);
 }

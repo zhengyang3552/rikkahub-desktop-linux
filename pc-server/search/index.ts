@@ -1,4 +1,4 @@
-// search/index.ts — 搜索服务（17 种实现、连接测试、多 key failover、custom_js 脚本执行）
+// search/index.ts — 搜索服务（19 种实现、连接测试、多 key failover、custom_js 脚本执行）
 // 纪律：负责 search_web / scrape_web 工具的具体实现与搜索服务测试。
 // 不处理路由、不处理 SSE；请求日志暂经 ../server 的 addLog 记录（3.5 拆 api/ 时收敛）。
 
@@ -8,6 +8,8 @@ import { domainOfUrl, faviconForUrl, isRecord, stripHtml } from "../foundation/u
 import { state } from "../persistence/json-store";
 import { jsonBody, textBody } from "../model-providers";
 import { addLog } from "../api/logs";
+import { resolveSearchDepth } from "./service-depth";
+import { requireServiceEndpoint } from "./service-endpoints";
 
 export function buildSearchContext() {
   if (!state.settings.enableWebSearch) return "";
@@ -184,7 +186,7 @@ function maskSearchKey(key: string): string {
 function searchKeyFailCode(e: unknown): string {
   if (e instanceof SearchKeyError) {
     if (e.status === 401 || e.status === 403) return "auth_invalid";
-    if (e.status === 429) return "quota_exhausted";
+    if (e.status === 429 || e.status === 402) return "quota_exhausted";
     return "key_error";
   }
   // 非 SearchKeyError:网络断开 / DNS / 5xx / 响应解析失败等——换 key 解决不了,
@@ -285,6 +287,153 @@ async function runCustomJsScrape(service: Record<string, JsonValue>, target: str
   };
 }
 
+// === Exa 时效证据 / 请求体构造(对齐 ExaSearchService.kt)===
+const EXA_MAX_EVIDENCE_TEXT = 8_000;
+const EXA_MAX_EVIDENCE_HIGHLIGHT = 1_200;
+const EXA_MAX_AGE_MIN = -1;
+const EXA_MAX_AGE_MAX = 720;
+
+/** 读取可选时效参数(startPublishedDate/endPublishedDate/includeDomains/excludeDomains/maxAgeHours),
+ *  由模型经 search_web 参数传入;非法/空白一律丢弃,maxAgeHours 钳到 [-1,720]。 */
+function buildExaEvidenceParams(params: Record<string, JsonValue>) {
+  const str = (key: string) => {
+    const value = params[key];
+    return typeof value === "string" && value.trim() ? value.trim() : undefined;
+  };
+  const strArray = (key: string) => {
+    const value = params[key];
+    if (!Array.isArray(value)) return undefined;
+    const list = value.map((entry) => (typeof entry === "string" ? entry.trim() : "")).filter((entry) => entry.length > 0);
+    return list.length ? list : undefined;
+  };
+  let maxAgeHours: number | undefined;
+  const rawAge = params.maxAgeHours;
+  if (typeof rawAge === "number" && Number.isFinite(rawAge)) {
+    const clamped = Math.trunc(rawAge);
+    if (clamped >= EXA_MAX_AGE_MIN && clamped <= EXA_MAX_AGE_MAX) maxAgeHours = clamped;
+  }
+  return {
+    startPublishedDate: str("startPublishedDate"),
+    endPublishedDate: str("endPublishedDate"),
+    includeDomains: strArray("includeDomains"),
+    excludeDomains: strArray("excludeDomains"),
+    maxAgeHours,
+  };
+}
+
+function buildExaSearchBody(
+  params: Record<string, JsonValue>,
+  resultSize: number,
+  evidence: ReturnType<typeof buildExaEvidenceParams>,
+) {
+  const query = String(params.query ?? params.q ?? "").trim();
+  const searchType = String(params.type ?? "auto").toLowerCase();
+  const hasEvidence = Boolean(
+    evidence.startPublishedDate || evidence.endPublishedDate || evidence.includeDomains || evidence.excludeDomains || evidence.maxAgeHours != null,
+  );
+  const contents: Record<string, JsonValue> = hasEvidence
+    ? { text: { maxCharacters: EXA_MAX_EVIDENCE_TEXT }, highlights: { maxCharacters: EXA_MAX_EVIDENCE_HIGHLIGHT } }
+    : { text: true };
+  if (evidence.maxAgeHours != null) contents.maxAgeHours = evidence.maxAgeHours;
+  const body: Record<string, JsonValue> = {
+    query,
+    numResults: resultSize,
+    type: ["fast", "auto", "deep"].includes(searchType) ? searchType : "auto",
+    contents,
+  };
+  if (evidence.startPublishedDate) body.startPublishedDate = evidence.startPublishedDate;
+  if (evidence.endPublishedDate) body.endPublishedDate = evidence.endPublishedDate;
+  if (evidence.includeDomains) body.includeDomains = evidence.includeDomains;
+  if (evidence.excludeDomains) body.excludeDomains = evidence.excludeDomains;
+  return body;
+}
+
+// === DeepSeek 工具接口(/v1/tools/search、/v1/tools/fetch)===
+// 错误体是 {"error":{"message"}}。402 是这个 key 所在账号余额不足,换 key(可能是另一个账号)有用;
+// fetch 的 403 是目标网页被对方的安全策略拒抓,与 key 无关,不换 key。
+function throwDeepSeekStatus(kind: "search" | "fetch", status: number, text: string): never {
+  let message = text.slice(0, 500);
+  try {
+    const parsed = JSON.parse(text);
+    if (typeof parsed?.error?.message === "string" && parsed.error.message) message = parsed.error.message;
+  } catch {
+    // 错误体不是 JSON:用原文
+  }
+  const detail = `DeepSeek ${kind} failed: #${status} ${message}`;
+  const keyError = status === 402 || (isSearchKeyError(status) && !(kind === "fetch" && status === 403));
+  if (keyError) throw new SearchKeyError(status, detail);
+  throw new Error(detail);
+}
+
+function deepSeekSearchBody(query: string, count: number) {
+  return { query, count: Math.min(50, Math.max(1, count)) };
+}
+
+// === 豆包(火山 Search-Infinity)响应解析(DoubaoSearchService.parseResponse)===
+// 豆包把鉴权失败装进 HTTP 200 的 ResponseMetadata.Error({"Message":"invalid api key",...})——
+// 不归为 401/403 的话,多 key failover 与测试失败码都会误判成"网络/其它",永不换 key。这里把
+// 明显的 key 类业务错误识别为 SearchKeyError(403),其余业务错误仍按普通 Error 抛。
+function isDoubaoKeyError(message: string): boolean {
+  return /invalid\s*api\s*key|invalid\s*token|unauthori[sz]ed|authentication|forbidden/i.test(message);
+}
+function throwDoubaoApiError(message: string): never {
+  if (isDoubaoKeyError(message)) throw new SearchKeyError(403, `Doubao: ${message}`);
+  throw new Error(`Doubao: ${message}`);
+}
+function parseDoubaoSearch(
+  mode: "global" | "custom",
+  raw: any,
+  response: Response,
+  text: string,
+  maxResults: number,
+  query: string,
+) {
+  if (!response.ok) throwSearchStatus(response.status, `Doubao search failed #${response.status}: ${text.slice(0, 500)}`);
+  const metaError = raw?.ResponseMetadata?.Error;
+  if (metaError && (metaError.Message || metaError.Code)) {
+    throwDoubaoApiError(String(metaError.Message ?? metaError.Code ?? "Doubao API error"));
+  }
+  const result = raw?.Result;
+  if (!result) throw new Error("Doubao response does not contain Result");
+  if (mode === "global") {
+    if (result.ErrorCode != null && result.ErrorCode !== 0) {
+      throwDoubaoApiError(String(result.ErrorMsg ?? `Doubao API error #${result.ErrorCode}`));
+    }
+    const documents = Array.isArray(result.Documents) ? result.Documents : [];
+    const images = documents
+      .flatMap((doc: any) => (Array.isArray(doc?.Snippet) ? doc.Snippet : []))
+      .map((snippet: any) => String(snippet?.Image?.ImageUrl ?? "").trim())
+      .filter((url: string) => url.length > 0);
+    return {
+      query,
+      service: "豆包",
+      images: [...new Set(images)],
+      items: documents.slice(0, maxResults).map((doc: any, index: number) =>
+        searchResult(index, {
+          title: doc?.Title,
+          url: doc?.Url,
+          text: (Array.isArray(doc?.Snippet) ? doc.Snippet : [])
+            .map((snippet: any) => String(snippet?.Text ?? "").trim())
+            .filter(Boolean)
+            .join("\n"),
+        }),
+      ),
+    };
+  }
+  const webResults = Array.isArray(result.WebResults) ? result.WebResults : [];
+  return {
+    query,
+    service: "豆包",
+    items: webResults.slice(0, maxResults).map((item: any, index: number) =>
+      searchResult(index, {
+        title: item?.Title,
+        url: item?.Url,
+        text: String(item?.Summary ?? "").trim() || String(item?.Snippet ?? ""),
+      }),
+    ),
+  };
+}
+
 export async function runSearchWeb(params: Record<string, JsonValue>) {
   const started = Date.now();
   const service = selectedSearchService();
@@ -299,17 +448,20 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
 
   if (type === "tavily") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
+      const endpoint = requireServiceEndpoint(service);
       const requestHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` };
-      const response = await fetchWithTimeout("https://api.tavily.com/search", {
+      // include_images 对齐安卓(TavilySearchService.kt:96):Tavily 顶层返回 images: string[],
+      // 与 Exa/豆包并列三大图源;不请求即恒空,模型拿到也无处引用(§3.1 缺口①)。
+      const response = await fetchWithTimeout(endpoint, {
         method: "POST",
         headers: requestHeaders,
-        body: JSON.stringify({ query, max_results: maxResults, search_depth: service.depth ?? "basic" }),
+        body: JSON.stringify({ query, max_results: maxResults, search_depth: resolveSearchDepth(service), include_images: true }),
       });
       const raw = await response.json();
       addLog({
         providerId: String(service.id ?? "search"),
         providerName: nameOfSearchService(service),
-        url: "https://api.tavily.com/search",
+        url: endpoint,
         ok: response.ok,
         status: response.status,
         kind: "tool:search_web",
@@ -323,9 +475,13 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
         error: response.ok ? undefined : jsonBody(raw),
       });
       if (!response.ok) throwSearchStatus(response.status, JSON.stringify(raw).slice(0, 500));
+      const images = (Array.isArray(raw.images) ? raw.images : [])
+        .map((url: any) => String(url ?? "").trim())
+        .filter((url: string) => url.length > 0);
       return {
         query,
         service: "Tavily",
+        images,
         items: (raw.results ?? []).slice(0, maxResults).map((item: any, index: number) =>
           searchResult(index, { title: item.title, url: item.url, text: item.content ?? item.raw_content }),
         ),
@@ -333,11 +489,14 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
     });
   }
 
-  if (type === "rikkahub") {
-    const exec = async (apiKey: string) => {
-      const endpoint = "https://api.rikka-ai.com/v1/search";
-      const requestBody = { q: query, depth: service.depth ?? "standard", outputType: "sourcedAnswer", includeImages: false };
-      const requestHeaders = { "Content-Type": "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) };
+  // Exa(ExaSearchService.kt):search 带 type(fast/auto/deep)+ contents(text/highlights)+
+  // 可选时效/域过滤;Authorization Bearer(非旧 x-api-key)。scrape 走 api.exa.ai/contents。
+  if (type === "exa") {
+    return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
+      const endpoint = requireServiceEndpoint(service);
+      const evidenceParams = buildExaEvidenceParams(params);
+      const requestBody = buildExaSearchBody(params, maxResults, evidenceParams);
+      const requestHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` };
       const response = await fetchWithTimeout(endpoint, {
         method: "POST",
         headers: requestHeaders,
@@ -360,33 +519,43 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
         responseBody: textBody(text),
         error: response.ok ? undefined : textBody(text),
       });
-      if (!response.ok) throwSearchStatus(response.status, `RikkaHub search failed with code ${response.status}: ${text.slice(0, 500)}`);
+      if (!response.ok) throwSearchStatus(response.status, `Exa search failed with code ${response.status}: ${text.slice(0, 500)}`);
+      const results = Array.isArray(raw.results) ? raw.results : [];
+      const images = results
+        .map((item: any) => String(item?.image ?? "").trim())
+        .filter((url: string) => url.length > 0);
       return {
         query,
-        service: "RikkaHub",
-        answer: raw.answer,
-        items: (raw.sources ?? []).slice(0, maxResults).map((item: any, index: number) =>
-          searchResult(index, { title: item.name, url: item.url, text: item.snippet }),
+        service: "Exa",
+        answer: typeof raw.output?.content === "string" ? raw.output.content : undefined,
+        images,
+        items: results.slice(0, maxResults).map((item: any, index: number) =>
+          searchResult(index, {
+            title: item.title,
+            url: item.url,
+            text: item.text ?? item.summary ?? (Array.isArray(item.highlights) ? item.highlights.join("\n") : ""),
+          }),
         ),
       };
-    };
-    const rawKey = String(service.apiKey ?? "");
-    return rawKey.trim() ? withSearchKeyFailover(rawKey, exec) : exec("");
+    });
   }
 
-  if (type === "exa") {
+  // Serper(google.serper.dev):Google 结果 API。answerBox/knowledgeGraph 合成答案,organic 出列表。
+  if (type === "serper") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
-      const requestHeaders = { "Content-Type": "application/json", "x-api-key": apiKey };
-      const response = await fetchWithTimeout("https://api.exa.ai/search", {
+      const endpoint = requireServiceEndpoint(service);
+      const requestBody = { q: query, num: maxResults };
+      const requestHeaders = { "Content-Type": "application/json", "X-API-KEY": apiKey };
+      const response = await fetchWithTimeout(endpoint, {
         method: "POST",
         headers: requestHeaders,
-        body: JSON.stringify({ query, numResults: maxResults }),
+        body: JSON.stringify(requestBody),
       });
-      const raw = await response.json();
+      const { text, raw } = await parseJsonResponse(response);
       addLog({
         providerId: String(service.id ?? "search"),
         providerName: nameOfSearchService(service),
-        url: "https://api.exa.ai/search",
+        url: endpoint,
         ok: response.ok,
         status: response.status,
         kind: "tool:search_web",
@@ -395,24 +564,108 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
         method: "POST",
         requestHeaders,
         responseHeaders: Object.fromEntries(response.headers.entries()),
-        requestBody: jsonBody({ query, maxResults }),
-        responseBody: jsonBody(raw),
-        error: response.ok ? undefined : jsonBody(raw),
+        requestBody: jsonBody(requestBody),
+        responseBody: textBody(text),
+        error: response.ok ? undefined : textBody(text),
       });
-      if (!response.ok) throwSearchStatus(response.status, JSON.stringify(raw).slice(0, 500));
+      if (!response.ok) throwSearchStatus(response.status, `Serper search failed with code ${response.status}: ${text.slice(0, 500)}`);
+      const answer =
+        (typeof raw.answerBox?.answer === "string" && raw.answerBox.answer) ||
+        (typeof raw.answerBox?.snippet === "string" && raw.answerBox.snippet) ||
+        (typeof raw.knowledgeGraph?.description === "string" ? raw.knowledgeGraph.description : undefined);
       return {
         query,
-        service: "Exa",
-        items: (raw.results ?? []).slice(0, maxResults).map((item: any, index: number) =>
-          searchResult(index, { title: item.title, url: item.url, text: item.text ?? item.summary }),
+        service: "Serper",
+        answer,
+        items: (raw.organic ?? []).slice(0, maxResults).map((item: any, index: number) =>
+          searchResult(index, { title: item.title, url: item.link, text: item.snippet }),
         ),
       };
     });
   }
 
+  // DeepSeek(api.deepseek.com/v1/tools/search):summary 是给模型读的长摘要(600–800 字),空时退回界面用的 snippet。
+  if (type === "deepseek") {
+    return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
+      const endpoint = requireServiceEndpoint(service);
+      const requestBody = deepSeekSearchBody(query, maxResults);
+      const requestHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` };
+      const response = await fetchWithTimeout(endpoint, {
+        method: "POST",
+        headers: requestHeaders,
+        body: JSON.stringify(requestBody),
+      });
+      const { text, raw } = await parseJsonResponse(response);
+      addLog({
+        providerId: String(service.id ?? "search"),
+        providerName: nameOfSearchService(service),
+        url: endpoint,
+        ok: response.ok,
+        status: response.status,
+        kind: "tool:search_web",
+        toolName: "search_web",
+        durationMs: Date.now() - started,
+        method: "POST",
+        requestHeaders,
+        responseHeaders: Object.fromEntries(response.headers.entries()),
+        requestBody: jsonBody(requestBody),
+        responseBody: textBody(text),
+        error: response.ok ? undefined : textBody(text),
+      });
+      if (!response.ok) throwDeepSeekStatus("search", response.status, text);
+      const results = Array.isArray(raw.results) ? raw.results : [];
+      return {
+        query,
+        service: "DeepSeek",
+        items: results.slice(0, maxResults).map((item: any, index: number) =>
+          searchResult(index, {
+            title: item?.title,
+            url: item?.url,
+            text: String(item?.summary ?? "").trim() ? item.summary : item?.snippet,
+          }),
+        ),
+      };
+    });
+  }
+
+  // 豆包(火山 Search-Infinity,DoubaoSearchService.kt):GLOBAL/CUSTOM 两模,端点与字段各不同。
+  if (type === "doubao") {
+    return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
+      const mode = String(service.mode ?? "custom").toLowerCase() === "global" ? "global" : "custom";
+      const endpoint = requireServiceEndpoint(service);
+      const requestBody = mode === "global"
+        ? { Query: query, DocCount: Math.min(20, Math.max(1, maxResults)), MaxSnippetLength: 300, MaxImageCountPerDoc: 1 }
+        : { Query: query, SearchType: "web", Count: Math.min(50, Math.max(1, maxResults)), QueryControl: { QueryRewrite: false } };
+      const requestHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` };
+      const response = await fetchWithTimeout(endpoint, {
+        method: "POST",
+        headers: requestHeaders,
+        body: JSON.stringify(requestBody),
+      });
+      const { text, raw } = await parseJsonResponse(response);
+      addLog({
+        providerId: String(service.id ?? "search"),
+        providerName: nameOfSearchService(service),
+        url: endpoint,
+        ok: response.ok,
+        status: response.status,
+        kind: "tool:search_web",
+        toolName: "search_web",
+        durationMs: Date.now() - started,
+        method: "POST",
+        requestHeaders,
+        responseHeaders: Object.fromEntries(response.headers.entries()),
+        requestBody: jsonBody(requestBody),
+        responseBody: textBody(text),
+        error: response.ok ? undefined : textBody(text),
+      });
+      return parseDoubaoSearch(mode, raw, response, text, maxResults, query);
+    });
+  }
+
   if (type === "zhipu") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
-      const endpoint = "https://open.bigmodel.cn/api/paas/v4/web_search";
+      const endpoint = requireServiceEndpoint(service);
       const requestBody = { search_query: query, search_engine: "search_std", count: maxResults };
       const requestHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` };
       const response = await fetchWithTimeout(endpoint, {
@@ -450,7 +703,7 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
 
   if (type === "brave") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
-      const endpoint = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${maxResults}`;
+      const endpoint = `${requireServiceEndpoint(service)}?q=${encodeURIComponent(query)}&count=${maxResults}`;
       const requestHeaders = { Accept: "application/json", "X-Subscription-Token": apiKey };
       const response = await fetchWithTimeout(endpoint, { headers: requestHeaders });
       const { text, raw } = await parseJsonResponse(response);
@@ -482,21 +735,23 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
   }
 
   if (type === "searxng") {
-    const baseUrl = String(service.url ?? "").trim().replace(/\/+$/, "");
-    if (!baseUrl) throw new Error("SearXNG URL cannot be empty");
-    const endpoint = new URL(`${baseUrl}/search`);
+    // 端点经 requireServiceEndpoint 解析(空地址给 SearXNG 专项错误);runSearchWeb 内已有
+    // 同型分支,此处是唯一剩余实现。
+    const endpoint = new URL(requireServiceEndpoint(service));
     endpoint.searchParams.set("q", query);
     endpoint.searchParams.set("format", "json");
     const engines = String(service.engines ?? "").trim();
     const language = String(service.language ?? "").trim();
     if (engines) endpoint.searchParams.set("engines", engines);
     if (language) endpoint.searchParams.set("language", language);
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { Accept: "application/json" };
     const username = String(service.username ?? "");
     const password = String(service.password ?? "");
-    if (username && password) headers.Authorization = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
+    if (username && password) {
+      headers.Authorization = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
+    }
     const response = await fetchWithTimeout(endpoint, { headers });
-    const { text, raw } = await parseJsonResponse(response);
+    const text = await response.text();
     addLog({
       providerId: String(service.id ?? "search"),
       providerName: nameOfSearchService(service),
@@ -513,19 +768,27 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
       responseBody: textBody(text),
       error: response.ok ? undefined : textBody(text),
     });
-    if (!response.ok) throw new Error(`SearXNG request failed with status ${response.status}: ${text.slice(0, 500)}`);
+    if (!response.ok) throw new Error(`SearXNG ${response.status}: ${text.slice(0, 500)}`);
+    let searxngRaw: { results?: any[] };
+    try {
+      searxngRaw = JSON.parse(text);
+    } catch {
+      throw new Error("SearXNG returned a non-JSON response — confirm the URL points to a SearXNG instance with format=json support");
+    }
     return {
       query,
       service: "SearXNG",
-      items: (raw.results ?? []).slice(0, maxResults).map((item: any, index: number) =>
-        searchResult(index, { title: item.title, url: item.url, text: item.content }),
-      ),
+      items: (Array.isArray(searxngRaw.results) ? searxngRaw.results : [])
+        .slice(0, maxResults)
+        .map((item: any, index: number) =>
+          searchResult(index, { title: item.title, url: item.url, text: item.content ?? item.snippet ?? item.description }),
+        ),
     };
   }
 
   if (type === "tinyfish") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
-      const endpoint = `https://api.search.tinyfish.ai?query=${encodeURIComponent(query)}`;
+      const endpoint = `${requireServiceEndpoint(service)}?query=${encodeURIComponent(query)}`;
       const requestHeaders = { "X-API-Key": apiKey };
       const response = await fetchWithTimeout(endpoint, {
         headers: requestHeaders,
@@ -560,7 +823,7 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
 
   if (type === "perplexity") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
-      const endpoint = "https://api.perplexity.ai/search";
+      const endpoint = requireServiceEndpoint(service);
       const body: Record<string, JsonValue> = { query, max_results: maxResults };
       const requestHeaders = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
       const response = await fetchWithTimeout(endpoint, {
@@ -591,7 +854,7 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
 
   if (type === "bocha") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
-      const endpoint = "https://api.bochaai.com/v1/web-search";
+      const endpoint = requireServiceEndpoint(service);
       const summary = service.summary !== false;
       const body: Record<string, JsonValue> = { query, summary, count: maxResults };
       const requestHeaders = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
@@ -623,8 +886,8 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
 
   if (type === "linkup") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
-      const endpoint = "https://api.linkup.so/v1/search";
-      const depth = String(service.depth ?? "standard");
+      const endpoint = requireServiceEndpoint(service);
+      const depth = resolveSearchDepth(service) ?? "standard";
       const body: Record<string, JsonValue> = { q: query, depth, outputType: "sourcedAnswer", includeImages: "false" };
       const requestHeaders = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
       const response = await fetchWithTimeout(endpoint, {
@@ -655,7 +918,7 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
 
   if (type === "metaso") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
-      const endpoint = "https://metaso.cn/api/v1/search";
+      const endpoint = requireServiceEndpoint(service);
       const body: Record<string, JsonValue> = { q: query, scope: "webpage", size: maxResults, includeSummary: false };
       const requestHeaders = { Authorization: `Bearer ${apiKey}`, Accept: "application/json", "Content-Type": "application/json" };
       const response = await fetchWithTimeout(endpoint, {
@@ -686,7 +949,8 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
 
   if (type === "ollama") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
-      const endpoint = "https://ollama.com/api/web_search";
+      const endpoint = requireServiceEndpoint(service);
+      // OllamaSearchService.kt:max_results 钳到 [5,10](上游接受区间)。
       const clamped = Math.max(5, Math.min(10, maxResults));
       const body: Record<string, JsonValue> = { query, max_results: clamped };
       const requestHeaders = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
@@ -718,7 +982,7 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
 
   if (type === "jina") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
-      const searchUrl = String(service.searchUrl ?? "").trim() || "https://s.jina.ai/";
+      const searchUrl = requireServiceEndpoint(service);
       const body: Record<string, JsonValue> = { q: query };
       const requestHeaders = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", Accept: "application/json" };
       const response = await fetchWithTimeout(searchUrl, {
@@ -749,7 +1013,7 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
 
   if (type === "firecrawl") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
-      const endpoint = "https://api.firecrawl.dev/v2/search";
+      const endpoint = requireServiceEndpoint(service);
       const body: Record<string, JsonValue> = { query, limit: maxResults };
       const requestHeaders = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
       const response = await fetchWithTimeout(endpoint, {
@@ -793,7 +1057,7 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
 
   if (type === "grok") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
-      const endpoint = String(service.customUrl ?? "").trim() || "https://api.x.ai/v1/responses";
+      const endpoint = requireServiceEndpoint(service);
       const model = String(service.model ?? "").trim() || "grok-4-fast";
       const systemPrompt = String(service.systemPrompt ?? "").trim()
         || "You are a helpful assistant that searches the web for the user. Respond with a concise answer and cite sources via web_search/x_search tools.";
@@ -864,61 +1128,6 @@ export async function runSearchWeb(params: Record<string, JsonValue>) {
     return result;
   }
 
-  if (type === "searxng") {
-    const baseUrl = String(service.url ?? "").trim().replace(/\/+$/, "");
-    if (!baseUrl) throw new Error("SearXNG URL is empty");
-    const searchParams = new URLSearchParams({ q: query, format: "json" });
-    const engines = String(service.engines ?? "").trim();
-    if (engines) searchParams.set("engines", engines);
-    const language = String(service.language ?? "").trim();
-    if (language) searchParams.set("language", language);
-    const endpoint = `${baseUrl}/search?${searchParams.toString()}`;
-    const headers: Record<string, string> = { Accept: "application/json" };
-    const username = String(service.username ?? "");
-    const password = String(service.password ?? "");
-    if (username && password) {
-      headers.Authorization = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
-    }
-    const response = await fetchWithTimeout(endpoint, { headers });
-    const text = await response.text();
-    addLog({
-      providerId: String(service.id ?? "search"),
-      providerName: nameOfSearchService(service),
-      url: endpoint,
-      ok: response.ok,
-      status: response.status,
-      kind: "tool:search_web",
-      toolName: "search_web",
-      durationMs: Date.now() - started,
-      method: "GET",
-      requestHeaders: headers,
-      responseHeaders: Object.fromEntries(response.headers.entries()),
-      requestBody: jsonBody({ query, maxResults }),
-      responseBody: textBody(text),
-      error: response.ok ? undefined : textBody(text),
-    });
-    if (!response.ok) throw new Error(`SearXNG ${response.status}: ${text.slice(0, 500)}`);
-    let searxngRaw: { results?: any[] };
-    try {
-      searxngRaw = JSON.parse(text);
-    } catch {
-      throw new Error("SearXNG returned a non-JSON response — confirm the URL points to a SearXNG instance with format=json support");
-    }
-    return {
-      query,
-      service: "SearXNG",
-      items: (Array.isArray(searxngRaw.results) ? searxngRaw.results : [])
-        .slice(0, maxResults)
-        .map((item: any, index: number) =>
-          searchResult(index, {
-            title: item.title,
-            url: item.url,
-            text: item.content ?? item.snippet ?? item.description,
-          }),
-        ),
-    };
-  }
-
   const requestHeaders = { "User-Agent": "Mozilla/5.0 RikkaHubPC/1.0" };
   const response = await fetchWithTimeout(`https://www.bing.com/search?q=${encodeURIComponent(query)}&count=${maxResults}`, {
     headers: requestHeaders,
@@ -978,9 +1187,127 @@ export async function runScrapeWeb(params: Record<string, JsonValue>) {
     });
     return result;
   }
+  if (type === "exa") {
+    // Exa scrape:api.exa.ai/contents,返回首条 result 的正文 + title(对齐 mapScrapedResult)。
+    return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
+      const endpoint = requireServiceEndpoint(service, "fetch");
+      const evidence = buildExaEvidenceParams(params);
+      const requestBody: Record<string, JsonValue> = { urls: [target], text: { maxCharacters: EXA_MAX_EVIDENCE_TEXT } };
+      if (evidence.maxAgeHours != null) requestBody.maxAgeHours = evidence.maxAgeHours;
+      const requestHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` };
+      const response = await fetchWithTimeout(endpoint, {
+        method: "POST",
+        headers: requestHeaders,
+        body: JSON.stringify(requestBody),
+      });
+      const { text, raw } = await parseJsonResponse(response);
+      addLog({
+        providerId: String(service.id ?? "search"),
+        providerName: nameOfSearchService(service),
+        url: endpoint,
+        ok: response.ok,
+        status: response.status,
+        kind: "tool:scrape_web",
+        toolName: "scrape_web",
+        durationMs: Date.now() - started,
+        method: "POST",
+        requestHeaders,
+        responseHeaders: Object.fromEntries(response.headers.entries()),
+        requestBody: jsonBody(requestBody),
+        responseBody: textBody(text),
+        error: response.ok ? undefined : textBody(text),
+      });
+      if (!response.ok) throwSearchStatus(response.status, `Exa scrape failed with code ${response.status}: ${text.slice(0, 500)}`);
+      const item = Array.isArray(raw.results) ? raw.results[0] : null;
+      return {
+        url: String(item?.url ?? target),
+        title: item?.title,
+        description: undefined,
+        language: undefined,
+        text: String(item?.text ?? "").slice(0, 12000),
+      };
+    });
+  }
+  if (type === "ollama") {
+    // Ollama scrape:ollama.com/api/web_fetch,返回 { title, content }(OllamaSearchService.kt scrape)。
+    return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
+      const endpoint = requireServiceEndpoint(service, "fetch");
+      const requestBody = { url: target };
+      const requestHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` };
+      const response = await fetchWithTimeout(endpoint, {
+        method: "POST",
+        headers: requestHeaders,
+        body: JSON.stringify(requestBody),
+      });
+      const { text, raw } = await parseJsonResponse(response);
+      addLog({
+        providerId: String(service.id ?? "search"),
+        providerName: nameOfSearchService(service),
+        url: endpoint,
+        ok: response.ok,
+        status: response.status,
+        kind: "tool:scrape_web",
+        toolName: "scrape_web",
+        durationMs: Date.now() - started,
+        method: "POST",
+        requestHeaders,
+        responseHeaders: Object.fromEntries(response.headers.entries()),
+        requestBody: jsonBody(requestBody),
+        responseBody: textBody(text),
+        error: response.ok ? undefined : textBody(text),
+      });
+      if (!response.ok) throwSearchStatus(response.status, `Ollama fetch failed for ${target} with code ${response.status}: ${text.slice(0, 500)}`);
+      return {
+        url: target,
+        title: raw?.title,
+        description: undefined,
+        language: undefined,
+        text: String(raw?.content ?? "").slice(0, 12000),
+      };
+    });
+  }
+  if (type === "deepseek") {
+    // DeepSeek fetch:api.deepseek.com/v1/tools/fetch,返回 { title, content(Markdown) }。
+    return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
+      const endpoint = requireServiceEndpoint(service, "fetch");
+      const requestBody = { url: target };
+      const requestHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` };
+      const response = await fetchWithTimeout(endpoint, {
+        method: "POST",
+        headers: requestHeaders,
+        body: JSON.stringify(requestBody),
+      });
+      const { text, raw } = await parseJsonResponse(response);
+      addLog({
+        providerId: String(service.id ?? "search"),
+        providerName: nameOfSearchService(service),
+        url: endpoint,
+        ok: response.ok,
+        status: response.status,
+        kind: "tool:scrape_web",
+        toolName: "scrape_web",
+        durationMs: Date.now() - started,
+        method: "POST",
+        requestHeaders,
+        responseHeaders: Object.fromEntries(response.headers.entries()),
+        requestBody: jsonBody(requestBody),
+        responseBody: textBody(text),
+        error: response.ok ? undefined : textBody(text),
+      });
+      if (!response.ok) throwDeepSeekStatus("fetch", response.status, text);
+      const title = String(raw?.title ?? "").trim();
+      return {
+        url: target,
+        title: title || undefined,
+        description: undefined,
+        language: undefined,
+        text: String(raw?.content ?? "").slice(0, 12000),
+      };
+    });
+  }
   if (type === "tinyfish") {
     return await withSearchKeyFailover(String(service.apiKey ?? ""), async (apiKey) => {
-      const endpoint = "https://api.fetch.tinyfish.ai";
+      const endpoint = requireServiceEndpoint(service, "fetch");
       const requestBody = { urls: [target], format: "markdown" };
       const requestHeaders = { "Content-Type": "application/json", "X-API-Key": apiKey };
       const response = await fetchWithTimeout(endpoint, {
@@ -1048,34 +1375,16 @@ export async function testSearchService(service: SearchService) {
   const type = String(service.type ?? "");
   const name = String(service.name ?? (type || "Search"));
   const apiKey = String(service.apiKey ?? "");
-  if (type === "bing_local" || type === "rikkahub") {
-    if (type === "bing_local") {
-      return { status: "ok", name, endpoint: type, preview: "Built-in Bing local search is available without API key." };
-    }
+  if (type === "bing_local") {
+    return { status: "ok", name, endpoint: type, preview: "Built-in Bing local search is available without API key." };
   }
-  // custom_js 脚本自带鉴权(通过 fetch + args 执行,不读顶层 apiKey),searxng/rikkahub 同理免 key。
-  // 此处必须放行这三类,否则空 key 时抛 "Custom JS API Key is empty" 拦住测试。
-  if (type !== "searxng" && type !== "rikkahub" && type !== "custom_js" && splitSearchApiKeys(apiKey).length === 0) {
+  // custom_js 脚本自带鉴权(通过 fetch + args 执行,不读顶层 apiKey),searxng 同理免 key。
+  // 此处必须放行这两类,否则空 key 时抛 "Custom JS API Key is empty" 拦住测试。
+  if (type !== "searxng" && type !== "custom_js" && splitSearchApiKeys(apiKey).length === 0) {
     throw new Error(`${name} API Key is empty`);
   }
-  if (type === "rikkahub") {
-    const endpoint = "https://api.rikka-ai.com/v1/search";
-    const exec = async (k: string): Promise<string> => {
-      const response = await fetchWithTimeout(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...(k ? { Authorization: `Bearer ${k}` } : {}) },
-        body: JSON.stringify({ q: "RikkaHub", depth: service.depth ?? "standard", outputType: "sourcedAnswer", includeImages: false }),
-      });
-      const text = await response.text();
-      if (!response.ok) throwSearchStatus(response.status, `${response.status}: ${text.slice(0, 500)}`);
-      return text;
-    };
-    if (apiKey.trim()) return runSearchKeyTestResult(name, endpoint, apiKey, exec);
-    const text = await exec("");
-    return { status: "ok", name, endpoint, preview: textBody(text) };
-  }
   if (type === "tavily") {
-    const endpoint = "https://api.tavily.com/search";
+    const endpoint = requireServiceEndpoint(service);
     return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
       const response = await fetchWithTimeout(endpoint, {
         method: "POST",
@@ -1088,11 +1397,12 @@ export async function testSearchService(service: SearchService) {
     });
   }
   if (type === "exa") {
-    const endpoint = "https://api.exa.ai/search";
+    const endpoint = requireServiceEndpoint(service);
     return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
       const response = await fetchWithTimeout(endpoint, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "x-api-key": k },
+        // 与 runSearchWeb 对齐:Authorization Bearer(非 x-api-key),numResults 最小化。
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${k}` },
         body: JSON.stringify({ query: "RikkaHub", numResults: 1 }),
       });
       const text = await response.text();
@@ -1100,8 +1410,60 @@ export async function testSearchService(service: SearchService) {
       return text;
     });
   }
+  if (type === "serper") {
+    const endpoint = requireServiceEndpoint(service);
+    return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
+      const response = await fetchWithTimeout(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-API-KEY": k },
+        body: JSON.stringify({ q: "RikkaHub", num: 1 }),
+      });
+      const text = await response.text();
+      if (!response.ok) throwSearchStatus(response.status, `${response.status}: ${text.slice(0, 500)}`);
+      return text;
+    });
+  }
+  if (type === "deepseek") {
+    const endpoint = requireServiceEndpoint(service);
+    return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
+      const response = await fetchWithTimeout(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${k}` },
+        body: JSON.stringify(deepSeekSearchBody("RikkaHub", 1)),
+      });
+      const text = await response.text();
+      if (!response.ok) throwDeepSeekStatus("search", response.status, text);
+      return text;
+    });
+  }
+  if (type === "doubao") {
+    const mode = String(service.mode ?? "custom").toLowerCase() === "global" ? "global" : "custom";
+    const endpoint = requireServiceEndpoint(service);
+    return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
+      const body = mode === "global"
+        ? { Query: "RikkaHub", DocCount: 1, MaxSnippetLength: 300, MaxImageCountPerDoc: 1 }
+        : { Query: "RikkaHub", SearchType: "web", Count: 1, QueryControl: { QueryRewrite: false } };
+      const response = await fetchWithTimeout(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${k}` },
+        body: JSON.stringify(body),
+      });
+      const text = await response.text();
+      // 豆包把业务错误装进 ResponseMetadata.Error(HTTP 仍 200),测试也要识别;key 类错误
+      // 走 throwDoubaoApiError 归一为可换 key(与 runSearchWeb 同语义)。
+      if (!response.ok) throwSearchStatus(response.status, `${response.status}: ${text.slice(0, 500)}`);
+      let raw: any = null;
+      // 解析失败视为非 JSON 响应(同 parseJsonResponse 兜底):raw 留 null,metaError 取不到则不误报业务错误。
+      try { raw = text ? JSON.parse(text) : null; } catch { raw = null; }
+      const metaError = raw?.ResponseMetadata?.Error;
+      if (metaError && (metaError.Message || metaError.Code)) {
+        throwDoubaoApiError(String(metaError.Message ?? metaError.Code ?? "Doubao API error"));
+      }
+      return text;
+    });
+  }
   if (type === "tinyfish") {
-    const endpoint = "https://api.search.tinyfish.ai?query=RikkaHub";
+    const endpoint = `${requireServiceEndpoint(service)}?query=RikkaHub`;
     return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
       const response = await fetchWithTimeout(endpoint, {
         headers: { "X-API-Key": k },
@@ -1112,7 +1474,7 @@ export async function testSearchService(service: SearchService) {
     });
   }
   if (type === "zhipu") {
-    const endpoint = "https://open.bigmodel.cn/api/paas/v4/web_search";
+    const endpoint = requireServiceEndpoint(service);
     return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
       const response = await fetchWithTimeout(endpoint, {
         method: "POST",
@@ -1125,7 +1487,7 @@ export async function testSearchService(service: SearchService) {
     });
   }
   if (type === "brave") {
-    const endpoint = "https://api.search.brave.com/res/v1/web/search?q=RikkaHub&count=1";
+    const endpoint = `${requireServiceEndpoint(service)}?q=RikkaHub&count=1`;
     return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
       const response = await fetchWithTimeout(endpoint, { headers: { Accept: "application/json", "X-Subscription-Token": k } });
       const text = await response.text();
@@ -1134,15 +1496,16 @@ export async function testSearchService(service: SearchService) {
     });
   }
   if (type === "searxng") {
-    const baseUrl = String(service.url ?? "").trim().replace(/\/+$/, "");
-    if (!baseUrl) throw new Error("SearXNG URL is empty");
     // 与 runSearchWeb 的 searxng 分支保持一致:带上 engines/language,让测试贴近真实搜索行为。
-    const searchParams = new URLSearchParams({ q: "RikkaHub", format: "json" });
+    const url = new URL(requireServiceEndpoint(service));
+    const searchParams = url.searchParams;
+    searchParams.set("q", "RikkaHub");
+    searchParams.set("format", "json");
     const engines = String(service.engines ?? "").trim();
     if (engines) searchParams.set("engines", engines);
     const language = String(service.language ?? "").trim();
     if (language) searchParams.set("language", language);
-    const endpoint = `${baseUrl}/search?${searchParams.toString()}`;
+    const endpoint = url.toString();
     const headers: Record<string, string> = { Accept: "application/json" };
     const username = String(service.username ?? "");
     const password = String(service.password ?? "");
@@ -1159,7 +1522,7 @@ export async function testSearchService(service: SearchService) {
     return { status: "ok", name, endpoint: "custom_js", preview: jsonBody(result) };
   }
   if (type === "firecrawl") {
-    const endpoint = "https://api.firecrawl.dev/v2/search";
+    const endpoint = requireServiceEndpoint(service);
     return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
       const response = await fetchWithTimeout(endpoint, {
         method: "POST",
@@ -1172,7 +1535,7 @@ export async function testSearchService(service: SearchService) {
     });
   }
   if (type === "grok") {
-    const endpoint = String(service.customUrl ?? "").trim() || "https://api.x.ai/v1/responses";
+    const endpoint = requireServiceEndpoint(service);
     const model = String(service.model ?? "").trim() || "grok-4-fast";
     return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
       const response = await fetchWithTimeout(endpoint, {
@@ -1196,7 +1559,7 @@ export async function testSearchService(service: SearchService) {
   // perplexity/bocha/linkup/metaso/ollama/jina:最小测试请求(query=RikkaHub、count/size=1)验证 key 可用。
   // 多 key 时 runSearchKeyTestResult 逐 key 测试并汇总状态。
   if (type === "perplexity") {
-    const endpoint = "https://api.perplexity.ai/search";
+    const endpoint = requireServiceEndpoint(service);
     return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
       const response = await fetchWithTimeout(endpoint, {
         method: "POST",
@@ -1209,7 +1572,7 @@ export async function testSearchService(service: SearchService) {
     });
   }
   if (type === "bocha") {
-    const endpoint = "https://api.bochaai.com/v1/web-search";
+    const endpoint = requireServiceEndpoint(service);
     return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
       const response = await fetchWithTimeout(endpoint, {
         method: "POST",
@@ -1222,12 +1585,12 @@ export async function testSearchService(service: SearchService) {
     });
   }
   if (type === "linkup") {
-    const endpoint = "https://api.linkup.so/v1/search";
+    const endpoint = requireServiceEndpoint(service);
     return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
       const response = await fetchWithTimeout(endpoint, {
         method: "POST",
         headers: { Authorization: `Bearer ${k}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ q: "RikkaHub", depth: "standard", outputType: "sourcedAnswer", includeImages: "false" }),
+        body: JSON.stringify({ q: "RikkaHub", depth: resolveSearchDepth(service), outputType: "sourcedAnswer", includeImages: "false" }),
       });
       const text = await response.text();
       if (!response.ok) throwSearchStatus(response.status, `${response.status}: ${text.slice(0, 500)}`);
@@ -1235,7 +1598,7 @@ export async function testSearchService(service: SearchService) {
     });
   }
   if (type === "metaso") {
-    const endpoint = "https://metaso.cn/api/v1/search";
+    const endpoint = requireServiceEndpoint(service);
     return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
       const response = await fetchWithTimeout(endpoint, {
         method: "POST",
@@ -1248,7 +1611,7 @@ export async function testSearchService(service: SearchService) {
     });
   }
   if (type === "ollama") {
-    const endpoint = "https://ollama.com/api/web_search";
+    const endpoint = requireServiceEndpoint(service);
     // runSearchService 把 max_results clamp 到 [5,10],这里取下界 5 避免被上游拒绝。
     return runSearchKeyTestResult(name, endpoint, apiKey, async (k) => {
       const response = await fetchWithTimeout(endpoint, {
@@ -1262,7 +1625,7 @@ export async function testSearchService(service: SearchService) {
     });
   }
   if (type === "jina") {
-    const searchUrl = String(service.searchUrl ?? "").trim() || "https://s.jina.ai/";
+    const searchUrl = requireServiceEndpoint(service);
     return runSearchKeyTestResult(name, searchUrl, apiKey, async (k) => {
       const response = await fetchWithTimeout(searchUrl, {
         method: "POST",

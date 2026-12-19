@@ -360,6 +360,27 @@ const mockServer = Bun.serve({
         data: [{ b64_json: tinyPngBase64 }],
       });
     }
+    if (url.pathname === "/google/v1/models/gemini-2.5-flash-image:generateContent") {
+      const body = await requestJson(req);
+      requests.push({ path: url.pathname, body });
+      return json({
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: "image/png",
+                    data: tinyPngBase64,
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }
     if (url.pathname === "/v1/responses") {
       const body = await requestJson(req);
       requests.push({ path: url.pathname, body });
@@ -621,6 +642,12 @@ async function api(path: string, init: RequestInit = {}) {
   return data;
 }
 
+/** 日志列表不带正文(PF.4),要看正文就按 id 逐条取详情。 */
+async function logsWithBodies(): Promise<AnyRecord[]> {
+  const list = await api("/api/logs");
+  return Promise.all(list.map((log: AnyRecord) => api(`/api/logs/${encodeURIComponent(log.id)}`)));
+}
+
 async function uploadFile(path: string, file: File) {
   const form = new FormData();
   form.append("files", file);
@@ -824,8 +851,7 @@ async function configure(useResponseApi: boolean) {
     method: "POST",
     body: JSON.stringify({
       chatModelId: modelId,
-      titleModelId: modelId,
-      suggestionModelId: "",
+      fastModelId: modelId,
       translateModeId: modelId,
       compressModelId: modelId,
     }),
@@ -836,8 +862,7 @@ async function configure(useResponseApi: boolean) {
       body: JSON.stringify({
         ...current,
         chatModelId: modelId,
-        titleModelId: modelId,
-        suggestionModelId: "",
+        fastModelId: modelId,
         translateModeId: modelId,
         compressModelId: modelId,
       }),
@@ -846,30 +871,56 @@ async function configure(useResponseApi: boolean) {
   return { modelId, providerId };
 }
 
-async function configureImageProvider(providerType: "openai" | "google") {
+async function configureImageProvider(providerType: "openai" | "google" | "dalle3") {
   const settings = await api("/api/settings");
-  const providerId = providerType === "openai" ? "smoke-image-openai-provider" : "smoke-image-google-provider";
-  const modelId = providerType === "openai" ? "smoke-image-openai-model" : "smoke-image-google-model";
+  const actualType = providerType === "dalle3" ? "openai" : providerType;
+  const providerId =
+    providerType === "openai"
+      ? "smoke-image-openai-provider"
+      : providerType === "dalle3"
+        ? "smoke-image-dalle3-provider"
+        : "smoke-image-google-provider";
+  const modelId =
+    providerType === "openai"
+      ? "smoke-image-openai-model"
+      : providerType === "dalle3"
+        ? "smoke-image-dalle3-model"
+        : "smoke-image-google-model";
   const model: AnyRecord = {
     id: modelId,
-    modelId: providerType === "openai" ? "gpt-image-2" : "gemini-2.5-flash-image",
-    displayName: providerType === "openai" ? "Mock GPT Image" : "Mock Gemini Image",
+    modelId:
+      providerType === "openai"
+        ? "gpt-image-2"
+        : providerType === "dalle3"
+          ? "dall-e-3"
+          : "gemini-2.5-flash-image",
+    displayName:
+      providerType === "openai"
+        ? "Mock GPT Image"
+        : providerType === "dalle3"
+          ? "Mock DALL-E 3"
+          : "Mock Gemini Image",
     type: "IMAGE",
-    inputModalities: providerType === "openai" ? ["TEXT", "IMAGE"] : ["TEXT"],
+    inputModalities: providerType === "dalle3" ? ["TEXT"] : ["TEXT", "IMAGE"],
     outputModalities: ["IMAGE"],
     abilities: [],
-    tools: providerType === "openai" ? [{ type: "image_generation" }] : [],
+    tools: actualType === "openai" ? [{ type: "image_generation" }] : [],
   };
   const provider: AnyRecord = {
-    type: providerType,
+    type: actualType,
     id: providerId,
     enabled: true,
-    name: providerType === "openai" ? "Mock OpenAI Image Provider" : "Mock Google Image Provider",
+    name:
+      providerType === "openai"
+        ? "Mock OpenAI Image Provider"
+        : providerType === "dalle3"
+          ? "Mock DALL-E 3 Provider"
+          : "Mock Google Image Provider",
     builtIn: false,
     shortDescription: "local smoke image provider",
     description: "local smoke image provider",
     apiKey: "smoke-key",
-    baseUrl: providerType === "openai" ? mockBaseUrl : `${mockBaseUrl.replace(/\/v1$/, "")}/google/v1`,
+    baseUrl: actualType === "openai" ? mockBaseUrl : `${mockBaseUrl.replace(/\/v1$/, "")}/google/v1`,
     chatCompletionsPath: "/chat/completions",
     useResponseApi: false,
     promptCaching: false,
@@ -884,8 +935,7 @@ async function configureImageProvider(providerType: "openai" | "google") {
     method: "POST",
     body: JSON.stringify({
       chatModelId: settings.chatModelId,
-      titleModelId: settings.titleModelId,
-      suggestionModelId: settings.suggestionModelId,
+      fastModelId: settings.fastModelId,
       translateModeId: settings.translateModeId,
       compressModelId: settings.compressModelId,
       ocrModelId: settings.ocrModelId,
@@ -1140,9 +1190,9 @@ async function runTemplateTimeAndSettingsSmoke() {
   const requestText = promptTextFromChatBody(first!);
   assert(requestText.includes("WRAPPED(user): 模板和时间提醒 smoke。"), "message template did not wrap user content");
   assert(requestText.includes("<time_reminder>Current time:"), "time reminder was not injected for first user message");
-  assert(requestText.includes("since last message"), "time reminder did not inject the one-hour gap branch for later user messages");
+  assert(requestText.includes("since last message"), "time reminder did not inject the gap branch for later user messages");
   const reminderCount = (requestText.match(/<time_reminder>/g) ?? []).length;
-  assert(reminderCount === 2, `time reminder should inject exactly first-user and one-hour-gap reminders, got ${reminderCount}`);
+  assert(reminderCount === 2, `time reminder should inject exactly first-user and gap reminders, got ${reminderCount}`);
 
   await api("/api/settings/favorite-models", {
     method: "POST",
@@ -2023,17 +2073,38 @@ async function runImageGenerationSmoke() {
   assert(Array.isArray(editRequest.body.image) && editRequest.body.image[0]?.name === "reference.png", "image edit did not upload reference file");
 
   await configureImageProvider("google");
+  const geminiEdited = await api("/api/images/generate", {
+    method: "POST",
+    body: JSON.stringify({
+      prompt: "smoke gemini native edit",
+      aspectRatio: "16:9",
+      referenceFileIds: [referenceId],
+    }),
+  });
+  assert(geminiEdited.status === "ok" && geminiEdited.images?.length === 1, "Gemini native image edit did not return one edited image");
+  assert(geminiEdited.images[0].type === "image_edit", "Gemini native edit type should be image_edit");
+  const geminiReq = requests
+    .slice(beforeCount)
+    .find((item) => item.path === "/google/v1/models/gemini-2.5-flash-image:generateContent");
+  assert(geminiReq, "Gemini native :generateContent request was not sent to provider");
+  assert(
+    Array.isArray(geminiReq.body?.generationConfig?.responseModalities) &&
+      geminiReq.body.generationConfig.responseModalities.includes("IMAGE"),
+    "Gemini native :generateContent missing IMAGE responseModality",
+  );
+
+  await configureImageProvider("dalle3");
   await expectApiError(
     "/api/images/generate",
     { method: "POST", body: JSON.stringify({ prompt: "blocked edit", referenceFileIds: [referenceId] }) },
-    "Gemini image edit is not supported",
+    "不支持参考图编辑",
   );
   // state.json 落盘走 scheduleThrottledSaveState(200ms 节流)——直接读文件可能早于落盘。
   await Bun.sleep(600);
   const stateAfter = JSON.parse(readFileSync(join(tempDir, "state.json"), "utf8"));
   assert(stateAfter.generatedImages.some((item: AnyRecord) => item.type === "image_generation" && item.prompt === "smoke generated image"), "generated image was not persisted");
   assert(stateAfter.generatedImages.some((item: AnyRecord) => item.type === "image_edit" && item.sourceFileIds?.[0] === referenceId), "edited image reference was not persisted");
-  const imageLogs = await api("/api/logs");
+  const imageLogs = await logsWithBodies();
   assert(imageLogs.some((log: AnyRecord) => log.kind === "provider:image:generation" && log.requestBody?.includes("smoke generated image")), "image generation log missing request body");
   assert(imageLogs.some((log: AnyRecord) => log.kind === "provider:image:edit" && log.requestBody?.includes("reference.png")), "image edit log missing multipart reference body");
   return { generated: generated.images.length, edited: edited.images.length, referenceId };
@@ -2118,7 +2189,7 @@ async function runEpubStatsLogsSmoke() {
   const groupNames = (stats.requestGroups ?? []).map((item: AnyRecord) => item.name);
   assert(groupNames.includes("模型请求"), "stats missing model request group");
   assert(stats.totals?.requests > 0, "stats missing request totals");
-  const logs = await api("/api/logs");
+  const logs = await logsWithBodies();
   // logs 已改为内存态(最近 100 条,对齐移动端)。备份导入会重置 logs/stats,此时只剩
   // imageGen + epub 产生的新日志。验证完整 body + method/headers 字段对齐移动端。
   assert(logs.some((log: AnyRecord) => log.requestBody && log.responseBody), "logs missing request/response body");
@@ -2303,7 +2374,7 @@ async function main() {
     const webDavBackup = await runWebDavBackupSmoke();
     const imageGeneration = await runImageGenerationSmoke();
     const epubStatsLogs = await runEpubStatsLogsSmoke();
-    const logs = await api("/api/logs");
+    const logs = await logsWithBodies();
     assert(logs.some((log: AnyRecord) => log.requestBody), "no request log with body captured");
     assert(logs.some((log: AnyRecord) => log.method && log.requestHeaders), "no request log with method/headers captured");
     console.log(JSON.stringify({

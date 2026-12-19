@@ -1,7 +1,7 @@
 // api/handlers/data.ts — 数据备份路由（data/webdav/*、data/s3/*、data/export|import|register-schema）
 // 纪律：纯搬迁自 server.ts routeApi()；备份 zip 结构与 Android 互导契约冻结。
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { Database } from "bun:sqlite";
 import type { S3Config, State, WebDavConfig } from "../../foundation/types";
@@ -13,7 +13,7 @@ import { state } from "../../persistence/json-store";
 import { getConversationsDb } from "../../conversations";
 import { countConversations } from "../../conversations/read-queries";
 import { createSettingsBackupZipToPath } from "../../backup/export";
-import { applyAndroidZipBackupFromPath, applyBackupPayload, customJsImportWarning, customJsScriptSignatures } from "../../backup/import";
+import { applyAndroidZipBackupFromPath, applyBackupPayload, buildImportWarnings, customJsImportWarning, customJsScriptSignatures } from "../../backup/import";
 import { normalizeS3Config, normalizeWebDavConfig } from "../../app-config/backup-config";
 import {
   s3Backup,
@@ -28,11 +28,29 @@ import {
   webDavRestore,
 } from "../../backup/storage";
 import { error, json, readJson, sseHeaders } from "../request";
+import { stripAuthSecrets } from "../auth";
 import { isLoopbackRequest } from "../net-context";
 import { sseFrame } from "../sse";
 import { updateSettings } from "../../app-config";
+import { recoverMissingAssistants, scanMissingAssistants } from "../../assistants/recovery";
+import { reinstallMissingPlugins } from "./plugins";
+
+/** 备份不带插件包:恢复完把包不在的市场 / Git 来源插件放到后台重装(不等它,结果进错误中心)。 */
+function afterRestore(): void {
+  void reinstallMissingPlugins();
+}
 
 export async function handleDataRoutes(request: Request, _url: URL, path: string): Promise<Response | null> {
+  // 数据恢复(对齐 APP b9c0d3b7,PC 落在备份与恢复页):会话引用了已删助手的,
+  // 全部会话视图都被当前助手过滤挡住——本对端点让它们重见天日。
+  // GET=扫描(只读),POST=为全部缺失助手创建占位助手(幂等,零缺失恢复 0)。
+  if (path === "data/assistant-recovery" && request.method === "GET") {
+    return json({ missing: scanMissingAssistants() });
+  }
+  if (path === "data/assistant-recovery" && request.method === "POST") {
+    const recovered = recoverMissingAssistants();
+    return json({ status: "ok", recovered, missing: scanMissingAssistants() });
+  }
   if (path === "data/webdav/config" && request.method === "POST") {
     const body = await readJson<Partial<WebDavConfig>>(request);
     const webDavConfig = normalizeWebDavConfig(body);
@@ -69,7 +87,10 @@ export async function handleDataRoutes(request: Request, _url: URL, path: string
     if (!fileName || fileName.includes("/") || fileName.includes("\\")) return error("Invalid WebDAV backup file name", 400);
     try {
       await webDavRestore(state.settings.webDavConfig, fileName);
-      return json({ status: "restored", settings: state.settings });
+      afterRestore();
+      // 恢复后 state.settings 含刚落盘的 webPasswordHash/OAuth 凭证,响应走与
+      // settings GET/SSE 同一净化纪律(auth.ts stripAuthSecrets),绝不原样出站。
+      return json({ status: "restored", settings: stripAuthSecrets(state.settings) });
     } catch (err) {
       return error(err instanceof Error ? err.message : String(err), 502);
     }
@@ -115,7 +136,8 @@ export async function handleDataRoutes(request: Request, _url: URL, path: string
           await webDavRestore(state.settings.webDavConfig, fileName, (message, percent) => {
             send("progress", { message, percent: percent ?? 0 });
           });
-          send("done", { status: "restored", settings: state.settings });
+          afterRestore();
+          send("done", { status: "restored", settings: stripAuthSecrets(state.settings) });
         } catch (err) {
           send("error", { error: friendlyRequestError(err, state.settings.proxyConfig) });
         } finally {
@@ -163,7 +185,9 @@ export async function handleDataRoutes(request: Request, _url: URL, path: string
     if (!fileName || fileName.includes("\\")) return error("Invalid S3 backup file name", 400);
     try {
       await s3Restore(state.settings.s3Config, fileName);
-      return json({ status: "restored", settings: state.settings });
+      afterRestore();
+      // 同 WebDAV restore:恢复后的 settings 必须经 stripAuthSecrets 才能回传前端。
+      return json({ status: "restored", settings: stripAuthSecrets(state.settings) });
     } catch (err) {
       return error(err instanceof Error ? err.message : String(err), 502);
     }
@@ -209,7 +233,8 @@ export async function handleDataRoutes(request: Request, _url: URL, path: string
           await s3Restore(state.settings.s3Config, fileName, (message, percent) => {
             send("progress", { message, percent: percent ?? 0 });
           });
-          send("done", { status: "restored", settings: state.settings });
+          afterRestore();
+          send("done", { status: "restored", settings: stripAuthSecrets(state.settings) });
         } catch (err) {
           send("error", { error: friendlyRequestError(err, state.settings.proxyConfig) });
         } finally {
@@ -218,6 +243,12 @@ export async function handleDataRoutes(request: Request, _url: URL, path: string
       },
     });
     return new Response(stream, { headers: sseHeaders() });
+  }
+  // 「知道了」:清除上次云端恢复的降级报告(PC-only、不参与导出)。只在报告有跳过/降级时
+  // 才会显示,用户确认后即消失,刷新不再出现。
+  if (path === "data/restore-report" && request.method === "DELETE") {
+    if (state.settings.lastRestoreReport) updateSettings({ ...state.settings, lastRestoreReport: null });
+    return json({ status: "ok" });
   }
   if (path === "data/export/status" && request.method === "GET") {
     const cachedDbPath = join(dataDir, "rikka_hub_cached.db");
@@ -375,9 +406,22 @@ export async function handleDataRoutes(request: Request, _url: URL, path: string
     // the upload completes, regardless of which path we took.
     const importStartedAt = Date.now();
     const customJsBefore = customJsScriptSignatures(state.settings);
-    const tmpRoot = join(dataDir, ".import-tmp");
+    const tmpParent = join(dataDir, ".import-tmp");
+    const tmpRoot = join(tmpParent, `run-${importStartedAt}-${Math.random().toString(36).slice(2, 8)}`);
     try {
-      rmSync(tmpRoot, { recursive: true, force: true });
+      if (existsSync(tmpParent)) {
+        try {
+          for (const entry of readdirSync(tmpParent)) {
+            try {
+              rmSync(join(tmpParent, entry), { recursive: true, force: true });
+            } catch {
+              /* Windows 杀软/句柄瞬时占用:留待下次导入清扫 */
+            }
+          }
+        } catch {
+          /* 父目录不可读时忽略,后续 mkdirSync 会报明确错误 */
+        }
+      }
       mkdirSync(tmpRoot, { recursive: true });
       // The on-disk temp file MUST end in `.zip` even though we don't know the format yet —
       // PowerShell's `Expand-Archive` checks the extension (not magic bytes) and refuses
@@ -436,6 +480,7 @@ export async function handleDataRoutes(request: Request, _url: URL, path: string
 
       if (isZip) {
         const summary = applyAndroidZipBackupFromPath(onDiskPath);
+        afterRestore();
         const elapsed = ((Date.now() - importStartedAt) / 1000).toFixed(1);
         console.log(`[import] Android zip processed in ${elapsed}s: settings=${summary.settingsImported} files=${summary.filesImported} skills=${summary.skillsImported} convs=${summary.conversationsImported} dbErr=${summary.dbReadError ?? "none"}`);
         const messages = [
@@ -446,16 +491,27 @@ export async function handleDataRoutes(request: Request, _url: URL, path: string
           summary.dbReadError ? `对话历史导入失败：${summary.dbReadError}` : "",
         ].filter(Boolean);
         const zipCustomJsWarning = customJsImportWarning(customJsBefore, state.settings);
-        return json({ status: "imported", source: "android-zip", summary: messages, warnings: zipCustomJsWarning ? [zipCustomJsWarning] : [], settings: state.settings });
+        // B2:汇总降级警告(custom_js 安全提醒 + 结构化降级报告),前端据此弹结果卡——
+        // 「成功但跳过/降级了 N 项」不再静默。
+        const zipWarnings = [
+          ...(zipCustomJsWarning ? [zipCustomJsWarning] : []),
+          ...buildImportWarnings(summary.report),
+        ];
+        return json({ status: "imported", source: "android-zip", summary: messages, warnings: zipWarnings, settings: stripAuthSecrets(state.settings) });
       }
       // PC JSON path — safe to read fully into memory; JSON backups are KB-MB, not GB.
       const text = readFileSync(onDiskPath, "utf-8");
       const body = JSON.parse(text) as { state?: Partial<State>; skills?: unknown } & Partial<State>;
-      applyBackupPayload(body);
+      const jsonReport = applyBackupPayload(body);
+      afterRestore();
       const elapsed = ((Date.now() - importStartedAt) / 1000).toFixed(1);
       console.log(`[import] PC json processed in ${elapsed}s`);
       const jsonCustomJsWarning = customJsImportWarning(customJsBefore, state.settings);
-      return json({ status: "imported", source: "pc-json", warnings: jsonCustomJsWarning ? [jsonCustomJsWarning] : [], settings: state.settings });
+      const jsonWarnings = [
+        ...(jsonCustomJsWarning ? [jsonCustomJsWarning] : []),
+        ...buildImportWarnings(jsonReport),
+      ];
+      return json({ status: "imported", source: "pc-json", warnings: jsonWarnings, settings: stripAuthSecrets(state.settings) });
     } catch (err) {
       const elapsed = ((Date.now() - importStartedAt) / 1000).toFixed(1);
       console.error(`[import] failed after ${elapsed}s:`, err);
@@ -463,7 +519,18 @@ export async function handleDataRoutes(request: Request, _url: URL, path: string
     } finally {
       // Always clean up the upload temp dir on success or failure. Avoids accumulating
       // 10+ GB of stale uploads on disk if the user retries.
-      try { rmSync(tmpRoot, { recursive: true, force: true }); } catch { /* best-effort */ }
+      try {
+        rmSync(tmpRoot, { recursive: true, force: true });
+      } catch {
+        /* best-effort:瞬时占用留待下次导入清扫 */
+      }
+      try {
+        if (existsSync(tmpParent) && readdirSync(tmpParent).length === 0) {
+          rmdirSync(tmpParent);
+        }
+      } catch {
+        /* 非空或占用时保留空壳无碍 */
+      }
     }
   }
   return null;

@@ -8,7 +8,8 @@
 //   * 失败的工作区动作(被拒/错误/bash 非零退出——失败就该大声,例行成功保持安静);
 // - 正文(text/媒体/loading)是切卡分界:模型"说一句话"即结束当前思考链。
 
-import type { ReasoningPart, ToolPart, UIMessagePart } from "~/types";
+import { GENERATE_IMAGE_TOOL_NAME } from "@server/tools/generate-image-contract";
+import type { NoticePart, ReasoningPart, ToolPart, UIMessagePart } from "~/types";
 
 import { isFailedWorkspaceAction } from "./workspace-tool-model";
 
@@ -22,6 +23,12 @@ export type ThinkingStep =
   | {
       type: "tool";
       tool: ToolPart;
+      partIndex: number;
+    }
+  | {
+      // 运行时通知(APP 一轮中途到达的,如后台命令退出):不是正文,与工具调用同列为一步。
+      type: "notice";
+      notice: NoticePart;
       partIndex: number;
     };
 
@@ -51,6 +58,13 @@ export type MessagePartBlock =
       // 运行中/成功的动作留在思维链折叠组内(WorkspaceActionStep),失败信号到达
       // 的瞬间才"弹出"成卡——恰好发生在需要抓用户注意力的时刻。
       type: "failedWorkspaceAction";
+      tool: ToolPart;
+      index: number;
+    }
+  | {
+      // 对话内联生图工具(generate_image):无论水波纹生成中、已出图还是待配置/待重试卡片,
+      // 本身即用户期待的视觉媒体内容,必须作为顶层内联画框展示而非折叠进隐藏步骤组。
+      type: "imageTool";
       tool: ToolPart;
       index: number;
     };
@@ -91,10 +105,20 @@ export function groupMessageParts(parts: UIMessagePart[]): MessagePartBlock[] {
       return;
     }
 
+    if (part.type === "notice") {
+      pushThinkingStep({ type: "notice", notice: part, partIndex: index }, index);
+      return;
+    }
+
     if (part.type === "tool") {
       if (isPendingTool(part)) {
         flushThinkingSteps();
         result.push({ type: "pendingTool", tool: part, index });
+        return;
+      }
+      if (part.toolName === GENERATE_IMAGE_TOOL_NAME) {
+        flushThinkingSteps();
+        result.push({ type: "imageTool", tool: part, index });
         return;
       }
       if (isFailedWorkspaceAction(part)) {

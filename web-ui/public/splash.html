@@ -1,0 +1,54 @@
+<!doctype html>
+<!--
+  Tauri 壳启动页(仅桌面安装形态使用,src-tauri/tauri.conf.json 的 window.url 指向它)。
+  为什么存在:窗口创建即开始加载,而后端 sidecar 要晚数百毫秒~数秒才绑定端口——
+  初始 URL 若直指 http://localhost:8080,这段空窗里用户看到的是 WebView2 的
+  「无法访问此页面 / ERR_CONNECTION_REFUSED」。本页是内嵌本地资源,零网络依赖,
+  永远画得出来;后端就绪后由壳(lib.rs 的端口标记守卫)eval 重导航到真实端口。
+  双生子约束:视觉必须与 app/root.tsx 的 HydrateFallback(SPA 启动屏)逐像素一致——
+  版式/色值/字号/动画任一处改动,两边同步改,否则两页接力时会出现可见跳变。
+  已知取舍:明暗只能跟 prefers-color-scheme(本页 origin 是 tauri.localhost,读不到
+  localhost:8080 的 localStorage 预绘制键);显式暗色+浅色系统的用户会在接力瞬间
+  看到一帧浅色——仍优于此前的整屏报错页。
+  严禁在本页设置 window.__RIKKAHUB_APP__:那是壳判断「SPA 已就位、无需重导航」的旗标。
+  必须设置 window.__RIKKAHUB_SPLASH__:壳守卫据此识别「当前文档是启动屏」——origin 接力
+  生效时只有启动屏才去首跳(旧 origin 上的接力页),其余文档一律直达最终 origin。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<script>window.__RIKKAHUB_SPLASH__=1</script>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>RikkaHub</title>
+<style>
+html,body{margin:0;height:100%;background:#f0ece3}
+#rikkahub-splash{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:44px;background:#f0ece3;color:#181b19}
+#rikkahub-splash .sp-brand{display:flex;align-items:center;gap:16px;transform:translateY(-6%)}
+#rikkahub-splash .sp-brand svg{width:44px;height:48px}
+#rikkahub-splash .sp-brand span{font:650 48px/1 system-ui,"Segoe UI",-apple-system,sans-serif;letter-spacing:-.02em}
+#rikkahub-splash .sp-dots{display:flex;gap:7px}
+#rikkahub-splash .sp-dots i{width:7px;height:7px;border-radius:9999px;background:rgba(24,27,25,.42);animation:rikkahub-splash-pulse 1.6s ease-in-out infinite backwards}
+@keyframes rikkahub-splash-pulse{0%,100%{opacity:.3}40%{opacity:1}}
+@media (prefers-reduced-motion:reduce){
+#rikkahub-splash .sp-dots i{animation-duration:2.4s}
+}
+@media (prefers-color-scheme:dark){
+html,body{background:#141615}
+#rikkahub-splash{background:#141615;color:#ebedea}
+#rikkahub-splash .sp-dots i{background:rgba(235,237,234,.46)}
+}
+</style>
+</head>
+<body>
+<div id="rikkahub-splash">
+  <div class="sp-brand">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="99 73 314 345" fill="currentColor" aria-hidden="true">
+      <path fill-opacity="0.48" d="M 144 418 C 162 356, 200 302, 246 254 C 266 232, 270 210, 252 184 C 222 142, 184 108, 152 90 C 142 84, 148 70, 164 74 C 214 88, 270 132, 304 188 C 320 214, 314 246, 286 276 C 240 324, 202 368, 178 418 Z" />
+      <path d="M 102 122 C 94 106, 108 92, 128 98 C 188 118, 252 166, 298 216 C 354 220, 400 248, 410 288 C 418 322, 392 350, 346 352 C 326 353, 322 362, 332 384 C 338 398, 342 410, 338 418 L 302 418 C 296 386, 288 352, 298 332 C 306 316, 326 314, 348 312 C 368 310, 376 298, 370 282 C 360 258, 324 242, 274 240 C 216 198, 146 156, 102 122 Z" />
+    </svg>
+    <span>RikkaHub</span>
+  </div>
+  <div class="sp-dots"><i></i><i style="animation-delay:.22s"></i><i style="animation-delay:.44s"></i></div>
+</div>
+</body>
+</html>

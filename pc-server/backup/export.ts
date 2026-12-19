@@ -3,24 +3,35 @@
 // 部分辅助（updateSettings 等）暂经 ../server 导入，3.5 拆 api/ 时收敛。
 
 import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { extname, join } from "node:path";
+import { basename, extname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import type { JsonValue } from "../foundation/types";
 import type { Settings } from "../foundation/types/settings";
+import {
+  ANDROID_ASR_PROVIDER_TYPES,
+  ANDROID_MESSAGE_PART_TYPES,
+  ANDROID_TTS_PROVIDER_TYPES,
+} from "../foundation/types/android-contract";
 import { isRecord, safeJsonStringify } from "../foundation/utils";
 import { dataDir, filesDir, skillsDir } from "../foundation/paths";
+import { resolveWallpapersDir, WALLPAPERS_SUBDIR } from "../files/wallpapers";
 import { isWindowsReservedName } from "../foundation/windows-names";
 import { reportError } from "../observability/app-errors";
 import { tempDir } from "../foundation/platform";
 import { state } from "../persistence/json-store";
+import { BACKUP_CARRIED_MIGRATIONS } from "../persistence/state-load";
+import { claudePromptCachingEnabled } from "../model-providers/prompt-cache-defaults";
 import { GLOBAL_MEMORY_ID, memoryStore } from "../memory/index";
 import { DEFAULT_ASSISTANT_ID, exportPcConversationsDump, flushConvDirtyNow, getConversationsDb, loadConversationNodesFromDb } from "../conversations";
+import { collectLiveReferencedFileIds } from "../files/live-refs";
 import { listAllConversationMetas } from "../conversations/read-queries";
-import { collectPcFileRefs, hashFileSha256 } from "./file-refs";
+import { hashFileSha256 } from "./file-refs";
 import { createZipFromDirectory } from "./zip";
 import { adaptWorkspaceToolPartForAndroid } from "./workspace-android-export";
 import androidSchemaV24 from "./android-schema-v24.json";
 import { exportSkills } from "../tools";
+import { normalizeMcpHeaders } from "../tools/mcp-headers";
+import { pluginMcpSource } from "../tools/mcp-source";
 
 export function copyDirRecursive(src: string, dest: string): number {
   let count = 0;
@@ -45,7 +56,7 @@ export function copyDirRecursive(src: string, dest: string): number {
 // 另:LLM 体系里不存在"文档"模态,且 PC/移动端当前都没有音视频对话能力,这些配置对
 // 用户只是无效元数据。
 // 纯函数:深拷贝,绝不改动内存中的运行时 state.settings,只清洗"写入备份文件"的内容。
-const BACKUP_INCOMPATIBLE_MODALITIES = new Set(["AUDIO", "VIDEO", "DOCUMENT"]);
+const BACKUP_INCOMPATIBLE_MODALITIES = new Set(["AUDIO", "VIDEO", "DOCUMENT", "PDF"]);
 
 function sanitizeModelModalitiesForExport(settings: Settings): Settings {
   return {
@@ -59,8 +70,16 @@ function sanitizeModelModalitiesForExport(settings: Settings): Settings {
           );
           return cleaned.length ? cleaned : ["TEXT"];
         };
+        const { contextLength: rawContextLength, ...modelRest } = modelItem;
+        const validContextLength =
+          typeof rawContextLength === "number" && Number.isFinite(rawContextLength) && Math.round(rawContextLength) > 0
+            ? Math.round(rawContextLength)
+            : undefined;
         return {
-          ...modelItem,
+          ...modelRest,
+          // APP 端 Model.contextLength 为非空 Int(默认 1_000_000):有效正整数原样导出,
+          // 未设置/无效值省略该键(绝不写 null),让 APP 端安全走自身默认值。
+          ...(validContextLength != null ? { contextLength: validContextLength } : {}),
           inputModalities: filterMods(modelItem.inputModalities),
           outputModalities: filterMods(modelItem.outputModalities),
         };
@@ -85,7 +104,10 @@ export function backupPayloadMetadataOnly(settingsOverride?: Settings, backupNam
     // Including them here caused OOM crashes for users with large imported Android histories.
     state: {
       settings,
+      // 只带描述设置数据形状的迁移标记(BACKUP_CARRIED_MIGRATIONS 头注);本机安装史的标记不随备份跨机(import.ts R4-1)。
+      appliedMigrations: (state.appliedMigrations ?? []).filter((marker) => BACKUP_CARRIED_MIGRATIONS.includes(marker)),
       generatedImages: state.generatedImages,
+      imageSessions: state.imageSessions ?? [],
       // backupName = zip 内 upload/ 实际文件名(去重/重名规避后),恢复端据此回链原 id(批5)。
       files: state.files.map((file) =>
         backupNameById?.has(file.id) ? { ...file, backupName: backupNameById.get(file.id) } : file,
@@ -152,9 +174,29 @@ export function rewriteAvatarsInSettings(settings: any, mapping: Record<string, 
         // 安卓对齐批6:allowConversationSystemPrompt 已是安卓正式字段(Assistant.kt),
         // 不再 strip——此前误删导致 PC→APP 后所有助手的会话级系统提示词开关归 false。
         delete fixed.mcpToolOverrides;
+        // 引擎插件绑定(插件记录同样不导出):APP 没有工作区引擎,kotlinx 也不认这个键。
+        delete fixed.enginePluginIds;
       }
       return fixed;
     });
+  }
+  // MCP 请求头:安卓 McpCommonOptions.headers 是 List<Pair<String,String>>,只认 {first,second}。
+  // 旧版设置页落成的 [["k","v"]] 元组会让 APP 的 settings 解码整体失败,导出时一律归一。
+  // 插件带来的服务器不导出(APP 没有对应插件;它们随插件记录走桌面端备份),助手对它们的勾选一并去掉。
+  if (stripPcOnly && Array.isArray(copy.mcpServers)) {
+    const pluginServerIds = new Set(copy.mcpServers.filter((server: unknown) => pluginMcpSource(server)).map((server: any) => String(server.id)));
+    copy.mcpServers = copy.mcpServers.filter((server: unknown) => !pluginMcpSource(server)).map((server: any) =>
+      isRecord(server) && isRecord(server.commonOptions)
+        ? { ...server, commonOptions: { ...server.commonOptions, headers: normalizeMcpHeaders(server.commonOptions.headers) } }
+        : server,
+    );
+    if (pluginServerIds.size > 0 && Array.isArray(copy.assistants)) {
+      copy.assistants = copy.assistants.map((assistant: any) =>
+        isRecord(assistant) && Array.isArray(assistant.mcpServers)
+          ? { ...assistant, mcpServers: assistant.mcpServers.filter((serverId: unknown) => !pluginServerIds.has(String(serverId))) }
+          : assistant,
+      );
+    }
   }
   // modeInjections role: PC uses "USER", Android expects "user"
   if (stripPcOnly && Array.isArray(copy.modeInjections)) {
@@ -175,7 +217,8 @@ export function rewriteAvatarsInSettings(settings: any, mapping: Record<string, 
       //   (从 localStorage 迁来,防端口变更导致 origin 隔离丢失)
       const pcOnlyDisplayFields = [
         "chatFontFamilyCss", "uiFontSize", "chatFontSize", "chatInputHeight",
-        "themeMode", "colorTheme", "userThemes", "language",
+        "themeMode", "colorTheme", "userThemes", "language", "wallpaper",
+        "githubStarPromptDismissed", "showMessageLinkIcons",
       ];
       for (const field of pcOnlyDisplayFields) {
         if (field in displaySetting) delete displaySetting[field];
@@ -195,9 +238,23 @@ export function rewriteAvatarsInSettings(settings: any, mapping: Record<string, 
     delete copy.proxyConfig;
     delete copy.preferredPort;
     delete copy.keybindings;
+    // webPasswordHash 是 PC-only 敏感字段(访问密码派生哈希):APP 无此概念,且敏感值不该
+    // 进跨端备份。pc-backup(PC→PC)不剥,跨机恢复带上(见 api/auth.ts)。
+    delete copy.webPasswordHash;
     // shellPath 是机器级 bash 绝对路径,PC→APP/跨机恢复无意义;带到目标机反而因路径不存在
     // 锁死 bash(getShellConfig 对不存在的 customShellPath 抛错),故剥离,目标机走自动探测。
     delete copy.shellPath;
+    // devPiPluginPaths 是工作区引擎插件的本机路径(开发者字段),APP 无工作区引擎。
+    delete copy.devPiPluginPaths;
+    // 引擎插件记录:安装位置是本机的,APP 没有工作区引擎。PC→PC 的 pc-backup 照常带上(包本身不带,目标机重装)。
+    delete copy.enginePlugins;
+    // 用户添加的插件市场源同为桌面端独有(APP 没有插件市场)。
+    delete copy.pluginMarketSources;
+    // 桌面端预置删除墓碑与原位快照(APP 无此机制,不写入移动端 settings.json)。
+    delete copy.deletedProviderPositions;
+    delete copy.dismissedProviderIds;
+    delete copy.dismissedAssistantIds;
+    delete copy.dismissedSearchServiceTypes;
     // 专题3 S-1(机制,详见 filterSearchServicesForAndroid):PC-only 搜索服务过滤 +
     // 选中下标修正;全被过滤时删键,让安卓走自身默认值(避免空列表越界)。
     if (Array.isArray(copy.searchServices)) {
@@ -212,10 +269,80 @@ export function rewriteAvatarsInSettings(settings: any, mapping: Record<string, 
         }
       }
     }
-    // Fix empty-string UUID fields — Android's Uuid deserializer rejects ""
-    const uuidFields = ["chatModelId", "titleModelId", "translateModeId", "suggestionModelId", "imageGenerationModelId", "ocrModelId", "compressModelId", "assistantId", "selectedTTSProviderId", "selectedASRProviderId"];
+    // C3:TTS/ASR provider 白名单清洗——type 不在 vendored 安卓全集内的整体滤掉(否则撑爆旧 APP
+    // 的 TTSProviderSetting/ASRProviderSetting 多态解码 = settings 恢复整体失败)。当前两端逐字对齐
+    // 不会滤掉任何值;这是面向「PC 未来先加、APP 未跟上」的纵深。选中 id 随之重定位到首个幸存项。
+    if (Array.isArray(copy.ttsProviders)) {
+      const before = copy.ttsProviders;
+      const kept = filterTtsProvidersForAndroid(before);
+      if (kept.length !== before.length) {
+        copy.ttsProviders = kept;
+        const sel = String(copy.selectedTTSProviderId ?? "");
+        copy.selectedTTSProviderId = kept.some((p) => isRecord(p) && String(p.id) === sel)
+          ? sel
+          : (isRecord(kept[0]) ? String(kept[0].id ?? "") : "");
+      }
+    }
+    if (Array.isArray(copy.asrProviders)) {
+      const before = copy.asrProviders;
+      const kept = filterAsrProvidersForAndroid(before);
+      if (kept.length !== before.length) {
+        copy.asrProviders = kept;
+        const sel = String(copy.selectedASRProviderId ?? "");
+        copy.selectedASRProviderId = kept.some((p) => isRecord(p) && String(p.id) === sel)
+          ? sel
+          : (isRecord(kept[0]) ? String(kept[0].id ?? "") : "");
+      }
+    }
+    // 订阅制供应商 OAuth 凭证(方案 §3 决策④):refresh token 是长效凭证,不扩散到移动端 zip。
+    // 剥 authMode/oauth 但保留供应商行——chatModelId/favoriteModels 等引用仍可解析,APP 侧表现
+    // 同「未填 key」。pc-backup(PC→PC)不剥,跨机恢复带上(免重登,与 apiKey 同策略)。
+    // 「Claude 提示缓存」桌面端可以不填(按端点取默认,官方端点开),APP 端字段必填、默认关:写生效值,两端聊天行为一致。
+    // 须在剥 authMode 之前算——订阅行的默认值靠它判定。
+    if (Array.isArray(copy.providers)) {
+      copy.providers = copy.providers.map((p: any) => {
+        if (!isRecord(p)) return p;
+        const withCaching = p.type === "claude" && typeof p.promptCaching !== "boolean"
+          ? { ...p, promptCaching: claudePromptCachingEnabled(p) }
+          : p;
+        const hadOAuth = withCaching.authMode === "oauth" || withCaching.oauth !== undefined || withCaching.oauthFlow !== undefined;
+        // PC-only 用量体系字段不进 APP zip(与 OAuth 凭证同一保密口径):usageOption.credentials
+        // 可携带长效凭据(火山 AK/SK、智谱组织/项目),balanceApiKey 是管理密钥类。APP 端没有
+        // 对应功能,剥除零损失;对所有行(含自定义)生效,不走下方 OAuth 早退分支。
+        const stripped = { ...withCaching };
+        delete stripped.usageOption;
+        delete stripped.balanceApiKey;
+        if (
+          Array.isArray(stripped.models) &&
+          stripped.models.some(
+            (m: JsonValue) => isRecord(m) && ("reasoningOverride" in m || "disabledAbilities" in m),
+          )
+        ) {
+          stripped.models = stripped.models.map((m: JsonValue): JsonValue => {
+            if (!isRecord(m) || (!("reasoningOverride" in m) && !("disabledAbilities" in m))) return m;
+            const { reasoningOverride: _dropOverride, disabledAbilities: _dropDisabled, ...restModel } = m;
+            return restModel;
+          });
+        }
+        if (!hadOAuth && stripped.presetId === undefined) return stripped;
+        delete stripped.authMode;
+        delete stripped.oauth;
+        delete stripped.oauthFlow;
+        delete stripped.presetId;
+        // 剥掉 OAuth 凭证后同步置 enabled=false:保留行与模型引用防断链,但不在 APP 侧以无 key 启用态误进模型选择器。
+        if (hadOAuth) stripped.enabled = false;
+        return stripped;
+      });
+    }
+    // 快速模型收敛:PC 内部统一用 fastModelId(对齐 APP)。导出前清掉 2.4.16 之前残留的
+    // titleModelId / suggestionModelId——新版 Android 的 Settings 数据类已删除这两个字段,
+    // 发未知键会被其序列化器拒收(state-load 正常路径已删,这里兜备份合并等异常残留)。
+    delete copy.titleModelId;
+    delete copy.suggestionModelId;
+    // Fix empty-string / "auto" sentinel UUID fields — Android's Uuid deserializer rejects "" and "auto"
+    const uuidFields = ["chatModelId", "fastModelId", "translateModeId", "imageGenerationModelId", "ocrModelId", "compressModelId", "assistantId", "selectedTTSProviderId", "selectedASRProviderId"];
     for (const field of uuidFields) {
-      if (field in copy && (copy[field] === "" || copy[field] === null || copy[field] === undefined)) {
+      if (field in copy && (copy[field] === "" || copy[field] === "auto" || copy[field] === null || copy[field] === undefined)) {
         copy[field] = crypto.randomUUID();
       }
     }
@@ -257,19 +384,51 @@ export function filterSearchServicesForAndroid(
   return { services: kept, selectedIndex: idx >= 0 ? idx : 0 };
 }
 
-/** A-3:导出方向的消息 part 清洗,策略与注解一致——带字符串判别符且非 PC-only 才保留
- *  (缺判别符的脏对象同样会让安卓多态解码即炸)。 */
+/** C3 降级兜底:把「安卓不认识」的消息 part 降级为占位 text part,而非原样硬发(硬发会让旧版
+ *  APP 的 UIMessagePart 多态解码抛 SerializationException = 会话永久打不开)。保留原始类型名
+ *  + 可读摘要,让用户在移动端至少看到「此处有一段桌面端新功能内容」。 */
+export function downgradeUnknownPartForAndroid(part: Record<string, unknown>): Record<string, unknown> {
+  const type = String(part.type ?? "unknown");
+  const summary =
+    typeof part.text === "string" && part.text.trim() ? part.text
+    : typeof (part as { reasoning?: unknown }).reasoning === "string" && String((part as { reasoning?: unknown }).reasoning).trim() ? String((part as { reasoning?: unknown }).reasoning)
+    : typeof part.toolName === "string" ? `[工具调用 ${part.toolName}]`
+    : typeof part.url === "string" ? `[附件 ${part.url}]`
+    : "";
+  return { type: "text", text: `[此内容(${type})暂不支持在 APP端显示]${summary ? `\n${summary}` : ""}` };
+}
+
+/** A-3 + C3:导出方向的消息 part 清洗——「黑名单删除 + 白名单降级」双闸。
+ *  ① PC-only 黑名单(loading 占位):删除,无信息量。
+ *  ② 缺判别符的脏对象:删除(安卓多态解码即炸)。
+ *  ③ 不在 vendored 安卓全集内的未知判别符:降级为占位 text part(C3 纵深——即便哨兵 C1 漏网、
+ *     PC 先于 APP 产出新 part,也绝不让未知值硬发出去)。安卓已知类型原样透传。 */
 export function filterMessagePartsForAndroid(
   parts: unknown[],
   pcOnlyTypes: ReadonlySet<string> = PC_ONLY_MESSAGE_PART_TYPES,
+  counter?: { downgraded: number },
 ): unknown[] {
-  return parts.filter((p) => isRecord(p) && typeof p.type === "string" && !pcOnlyTypes.has(p.type));
+  return parts
+    .filter((p) => isRecord(p) && typeof p.type === "string" && !pcOnlyTypes.has(p.type))
+    .map((p) => {
+      if (ANDROID_MESSAGE_PART_TYPES.has(String((p as Record<string, unknown>).type))) return p;
+      if (counter) counter.downgraded += 1;
+      return downgradeUnknownPartForAndroid(p as Record<string, unknown>);
+    });
 }
 
 /** PC-only 消息注解判别符(安卓 UIMessageAnnotation 只有 url_citation;PC 生成失败时
  *  写入的 model_call_error 若流入安卓即"会话打不开")。pi-fidelity 是 P7 引擎消息
- *  保真注解(块结构/思维链签名),纯 PC 工作区语义,同样不得流入安卓。 */
-export const PC_ONLY_ANNOTATION_TYPES: ReadonlySet<string> = new Set(["model_call_error", "pi-fidelity", "compaction_boundary"]);
+ *  保真注解(块结构/思维链签名),纯 PC 工作区语义,同样不得流入安卓;P3.4 起不再写入,
+ *  老会话里仍有,剥离保留 [LEGACY-READ: pi-fidelity]。steered 是
+ *  steer 插话用户消息的轻量标注(仅 PC 用于将来可选 UI 标记),同样不得流入安卓。 */
+export const PC_ONLY_ANNOTATION_TYPES: ReadonlySet<string> = new Set([
+  "model_call_error",
+  "ocr_fallback_error",
+  "pi-fidelity",
+  "compaction_boundary",
+  "steered",
+]);
 
 /** A-2:导出方向的注解清洗。只保留"带字符串判别符且非 PC-only"的注解——缺判别符的
  *  遗留脏对象与 PC-only 类型都会让安卓多态解码即炸;安卓自有/未来新增类型原样透传。 */
@@ -281,6 +440,20 @@ export function filterAnnotationsForAndroid(
   return annotations.filter(
     (a) => isRecord(a) && typeof a.type === "string" && !pcOnlyTypes.has(a.type),
   );
+}
+
+/** C3:导出方向的 TTS provider 清洗——type 不在 vendored 安卓全集内的整体过滤(否则会撑爆
+ *  旧 APP 的 TTSProviderSetting 多态解码 = settings 恢复整体失败)。当前 PC 12 家与安卓逐字对齐,
+ *  实际不会滤掉任何值;这是面向「PC 未来先加、APP 未跟上」的纵深防御。选中 id 由调用方重定位。 */
+export function filterTtsProvidersForAndroid(providers: unknown): unknown[] {
+  if (!Array.isArray(providers)) return [];
+  return providers.filter((p) => isRecord(p) && ANDROID_TTS_PROVIDER_TYPES.has(String(p.type)));
+}
+
+/** C3:ASR provider 同理(ASRProviderSetting 多态解码)。 */
+export function filterAsrProvidersForAndroid(providers: unknown): unknown[] {
+  if (!Array.isArray(providers)) return [];
+  return providers.filter((p) => isRecord(p) && ANDROID_ASR_PROVIDER_TYPES.has(String(p.type)));
 }
 
 /** A-1:把 PC 侧 preset 消息({role, content} 简化形态)转成安卓 UIMessage 形状。
@@ -311,18 +484,27 @@ export function toAndroidPresetMessage(pm: unknown): unknown {
  *    此前逐表重建只搬 PC 认识的数据,APP→PC→APP 一轮往返会清洗掉安卓侧其余数据(T-2)。
  *  - 无模板(纯 PC 用户首次导出):按 vendored 安卓 Room schema v24 全新建库。此前直接
  *    放弃生成,静默产出"安卓导入后没有任何会话"的 zip(T-1)。 */
-function generateRikkaHubDb(dbPath: string, backupNameById?: Map<number, string>): boolean {
+/** 安卓会话库生成的降级统计:C3 白名单把「安卓不认识」的 part 降级成占位 text 时计数,
+ *  由导出端汇成 X-Export-Warnings 透出(B2 联动)——用户必须知道「有内容在移动端会变成
+ *  占位文本」,而不是拿到一份看似完整、实则降级的备份。 */
+export interface AndroidDbBuildResult {
+  ok: boolean;
+  downgradedParts: number;
+}
+
+function generateRikkaHubDb(dbPath: string, backupNameById?: Map<number, string>): AndroidDbBuildResult {
   try {
     const cachedDbPath = join(dataDir, "rikka_hub_cached.db");
+    const counter = { downgraded: 0 };
     if (existsSync(cachedDbPath)) {
-      buildAndroidDbOnCachedBase(cachedDbPath, dbPath, backupNameById);
+      buildAndroidDbOnCachedBase(cachedDbPath, dbPath, backupNameById, counter);
     } else {
-      buildAndroidDbFromVendoredSchema(dbPath, backupNameById);
+      buildAndroidDbFromVendoredSchema(dbPath, backupNameById, counter);
     }
-    return true;
+    return { ok: true, downgradedParts: counter.downgraded };
   } catch (err) {
-    reportError("backup", "error", "安卓会话库生成失败，导出包将不含会话", err, "android_db_export_failed");
-    return false;
+    reportError("backup", "error", "APP端会话库生成失败，导出包将不含会话", err, "android_db_export_failed");
+    return { ok: false, downgradedParts: 0 };
   }
 }
 
@@ -348,7 +530,7 @@ const PC_MANAGED_CONVERSATION_COLUMNS = new Set([
  *  归并后把主库文件字节拷入 stage——延迟释放的句柄只挂在临时目录文件上,stage 内的
  *  rikka_hub.db 从头到尾不存在打开的句柄。不用 Database.deserialize 走全内存:cached 库
  *  是 WAL 模式,其镜像 deserialize 后任何访问都报 SQLITE_CANTOPEN(内存库不支持 WAL)。 */
-function buildAndroidDbOnCachedBase(cachedDbPath: string, dbPath: string, backupNameById?: Map<number, string>): void {
+function buildAndroidDbOnCachedBase(cachedDbPath: string, dbPath: string, backupNameById?: Map<number, string>, counter?: { downgraded: number }): void {
   const workPath = join(tempDir(), `rikkahub-android-db-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.db`);
   copyFileSync(cachedDbPath, workPath);
   const db = new Database(workPath);
@@ -373,7 +555,7 @@ function buildAndroidDbOnCachedBase(cachedDbPath: string, dbPath: string, backup
     if (db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='MemoryEntity'").get()) {
       db.exec("DELETE FROM MemoryEntity");
     }
-    insertConversationsIntoDb(db, backupNameById);
+    insertConversationsIntoDb(db, backupNameById, counter);
     insertMemoriesIntoDb(db);
     // ④ 回填安卓自有列(UPDATE 未命中 = 会话已在 PC 删除,自然跳过)。
     if (extraCols.length > 0 && extrasById.size > 0) {
@@ -399,7 +581,7 @@ function buildAndroidDbOnCachedBase(cachedDbPath: string, dbPath: string, backup
  *  app/schemas/…/24.json 的逐字节副本(安卓升级 Room 版本后同步替换并更新文件名);
  *  setupQueries 自带 room_master_table 建表 + identityHash 写入(Room 打开时校验),
  *  android_metadata 由安卓框架管理,这里按惯例补一行 locale。 */
-function buildAndroidDbFromVendoredSchema(dbPath: string, backupNameById?: Map<number, string>): void {
+function buildAndroidDbFromVendoredSchema(dbPath: string, backupNameById?: Map<number, string>, counter?: { downgraded: number }): void {
   const schema = (androidSchemaV24 as {
     database: {
       version: number;
@@ -419,7 +601,7 @@ function buildAndroidDbFromVendoredSchema(dbPath: string, backupNameById?: Map<n
         db.exec(idx.createSql.replaceAll("${TABLE_NAME}", entity.tableName));
       }
     }
-    insertConversationsIntoDb(db, backupNameById);
+    insertConversationsIntoDb(db, backupNameById, counter);
     insertMemoriesIntoDb(db);
     writeFileSync(dbPath, db.serialize());
   } finally {
@@ -473,6 +655,60 @@ export function wrapToolOutputEntriesForAndroid(output: unknown[]): unknown[] {
   );
 }
 
+/** PC → Android 导出净化:剥离早期历史 generate_image 工具载荷与元数据中可能残留的本机磁盘路径
+ *  (local_file_path / localFilePath) 与仅本机有效的数字 file_id / fileId,保留图片部件供 APP 展示。 */
+export function adaptGenerateImageToolPartForAndroid(part: Record<string, unknown>): Record<string, unknown> {
+  if (part.type !== "tool" || part.toolName !== "generate_image" || !Array.isArray(part.output)) return part;
+  let mutated = false;
+  const cleanedOutput = part.output.map((entry) => {
+    if (!isRecord(entry)) return entry;
+    if (entry.type === "text" && typeof entry.text === "string") {
+      try {
+        const parsed = JSON.parse(entry.text);
+        if (!isRecord(parsed)) return entry;
+        let payloadChanged = false;
+        const nextPayload: Record<string, unknown> = { ...parsed };
+        if ("local_file_path" in nextPayload) {
+          delete nextPayload.local_file_path;
+          payloadChanged = true;
+        }
+        if ("file_id" in nextPayload) {
+          delete nextPayload.file_id;
+          payloadChanged = true;
+        }
+        if (Array.isArray(nextPayload.images)) {
+          let itemChanged = false;
+          const nextImages = nextPayload.images.map((item) => {
+            if (!isRecord(item)) return item;
+            if (!("local_file_path" in item) && !("file_id" in item)) return item;
+            itemChanged = true;
+            const { local_file_path: _lfp, file_id: _fid, ...rest } = item;
+            return rest;
+          });
+          if (itemChanged) {
+            nextPayload.images = nextImages;
+            payloadChanged = true;
+          }
+        }
+        if (!payloadChanged) return entry;
+        mutated = true;
+        return { ...entry, text: JSON.stringify(nextPayload) };
+      } catch {
+        return entry;
+      }
+    }
+    if (entry.type === "image" && isRecord(entry.metadata)) {
+      const meta = entry.metadata;
+      if (!("fileId" in meta) && !("local_file_path" in meta) && !("localFilePath" in meta)) return entry;
+      mutated = true;
+      const { fileId: _fid, local_file_path: _lfp, localFilePath: _lfp2, ...restMeta } = meta;
+      return { ...entry, metadata: restMeta };
+    }
+    return entry;
+  });
+  return mutated ? { ...part, output: cleanedOutput } : part;
+}
+
 const ANDROID_UPLOAD_URI_PREFIX = "file:///data/user/0/me.rerere.rikkahub/files/upload/";
 export function rewritePcUrlsToAndroidUpload(jsonText: string, backupNameById: Map<number, string>): string {
   return jsonText.replace(/\/api\/files\/(\d+)\/content/g, (whole, idStr: string) => {
@@ -482,7 +718,7 @@ export function rewritePcUrlsToAndroidUpload(jsonText: string, backupNameById: M
   });
 }
 
-function insertConversationsIntoDb(db: InstanceType<typeof Database>, backupNameById?: Map<number, string>) {
+function insertConversationsIntoDb(db: InstanceType<typeof Database>, backupNameById?: Map<number, string>, counter?: { downgraded: number }) {
   // 安卓对齐批6:模板列存在时回写 custom_system_prompt(会话级系统提示词),按 PRAGMA
   // 判该列可否为 null。模板较老没有该列时保持 8 列写入,不破坏旧模板兼容。
   const convCols = db.prepare("PRAGMA table_info(ConversationEntity)").all() as { name: string; notnull: number }[];
@@ -526,6 +762,7 @@ function insertConversationsIntoDb(db: InstanceType<typeof Database>, backupName
             if (fixed.type === "tool") {
               // M3-2(§9.1B 增强层):pi 形状 → 安卓 workspace_* 原生形状,换原生 diff/终端卡渲染。
               fixed = adaptWorkspaceToolPartForAndroid(fixed);
+              fixed = adaptGenerateImageToolPartForAndroid(fixed);
               // 安卓对齐批6(审查A P0):无判别符工具载荷包装成 text part,详见 wrapToolOutputEntriesForAndroid。
               if (Array.isArray(fixed.output)) {
                 fixed.output = wrapToolOutputEntriesForAndroid(fixed.output);
@@ -540,7 +777,7 @@ function insertConversationsIntoDb(db: InstanceType<typeof Database>, backupName
               id: typeof m.id === "string" && UUID_RE.test(m.id) ? m.id : crypto.randomUUID(),
               role: String(m.role || "user").toLowerCase(),
               // A-3:PC-only part(loading 占位)与缺判别符脏对象过滤,详见助手注释。
-              parts: filterMessagePartsForAndroid(fixParts(m.parts || [])),
+              parts: filterMessagePartsForAndroid(fixParts(m.parts || []), PC_ONLY_MESSAGE_PART_TYPES, counter),
               // A-2:PC-only 注解(model_call_error)与缺判别符脏对象过滤,详见助手注释。
               annotations: filterAnnotationsForAndroid(m.annotations),
               finishedAt: toLocalDt(m.finishedAt) ?? null,
@@ -619,20 +856,9 @@ export function stageUploadFilesInto(
   return { staged, failed, firstError };
 }
 
-// R1-13:数据目录卫生的孤儿附件统计复用本扫描器,导出。
+// R1-13:数据目录卫生的孤儿附件统计复用本扫描器,导出。口径与运行时文件回收同源(files/live-refs)。
 export function collectReferencedFileIds(): Set<number> {
-  const ids = new Set<number>();
-  collectPcFileRefs(safeJsonStringify(state), ids);
-  for (const img of state.generatedImages ?? []) {
-    if (typeof img.fileId === "number") ids.add(img.fileId);
-  }
-  const db = getConversationsDb();
-  if (db) {
-    for (const row of db.prepare("SELECT messages FROM pc_message_node").all() as { messages: string }[]) {
-      collectPcFileRefs(row.messages, ids);
-    }
-  }
-  return ids;
+  return collectLiveReferencedFileIds();
 }
 
 type UploadStagingPlan = {
@@ -675,9 +901,10 @@ function buildUploadStagingPlan(): UploadStagingPlan {
     // PC 文件命名固定为 <id>.<ext>,path 找不到时回退到 filesDir 下按 id 重找,尽量不丢附件。
     let srcPath = file.path;
     if (!srcPath || !existsSync(srcPath)) {
+      const byBase = file.path ? join(filesDir, basename(file.path)) : "";
       const ext = extname(file.fileName || "") || extname(file.path || "") || "";
-      const fallback = join(filesDir, `${file.id}${ext}`);
-      srcPath = existsSync(fallback) ? fallback : "";
+      const byId = join(filesDir, `${file.id}${ext}`);
+      srcPath = byBase && existsSync(byBase) ? byBase : existsSync(byId) ? byId : "";
     }
     if (!srcPath) {
       missingSkipped++;
@@ -776,14 +1003,18 @@ export function createSettingsBackupZipToPath(targetZipPath: string, onProgress?
       const dumped = exportPcConversationsDump(join(stageDir, "pc_conversations.db"));
       if (dumped >= 0) console.log(`[backup] pc_conversations.db staged (${dumped} conversations)`);
     } catch (dumpErr) {
-      reportError("backup", "error", "PC 会话库导出失败，恢复时将回退安卓格式", dumpErr, "pc_db_export_failed");
+      reportError("backup", "error", "桌面端会话库导出失败，恢复时将回退 APP端格式", dumpErr, "pc_db_export_failed");
     }
     if ((getConversationsDb() ? listAllConversationMetas(getConversationsDb()!).length : 0) > 0 || memoryStore.exportFlat().length > 0) {
       onProgress?.("正在生成对话数据库...");
       const dbPath = join(stageDir, "rikka_hub.db");
       try {
-        const ok = generateRikkaHubDb(dbPath, uploadPlan.backupNameById);
-        if (ok) {
+        const dbResult = generateRikkaHubDb(dbPath, uploadPlan.backupNameById);
+        if (dbResult.ok) {
+          if (dbResult.downgradedParts > 0) {
+            // B2↔C3:有 part 被白名单降级成占位文本——知情透出,不再是「看似完整的降级备份」。
+            warnings.push(`${dbResult.downgradedParts} 段内容 APP端暂不支持，已在备份中降级为占位文本`);
+          }
           for (const suffix of ["-wal", "-shm", "-journal"]) {
             const p = dbPath + suffix;
             if (existsSync(p)) try { rmSync(p); } catch { /* */ }
@@ -794,12 +1025,12 @@ export function createSettingsBackupZipToPath(targetZipPath: string, onProgress?
           if (existsSync(dbPath)) try { rmSync(dbPath); } catch { /* */ }
           // B4-①:rikka_hub.db 是 PC→APP 会话的唯一载体,失败=该备份恢复后无会话。分级降级:
           // zip 仍产出(PC→PC 走 pc_conversations.db 不受影响),但记 warning 让前端显式告知。
-          warnings.push("对话数据库(rikka_hub.db)生成失败，本备份恢复到移动端将不含会话");
+          warnings.push("对话数据库(rikka_hub.db)生成失败，本备份恢复到 APP端将不含会话");
         }
       } catch (dbErr) {
         console.error("[backup] generateRikkaHubDb failed:", dbErr);
         if (existsSync(dbPath)) try { rmSync(dbPath); } catch { /* */ }
-        warnings.push("对话数据库(rikka_hub.db)生成失败，本备份恢复到移动端将不含会话");
+        warnings.push("对话数据库(rikka_hub.db)生成失败，本备份恢复到 APP端将不含会话");
       }
     }
     if (uploadPlan.copies.length > 0) {
@@ -833,6 +1064,23 @@ export function createSettingsBackupZipToPath(targetZipPath: string, onProgress?
       const fontsStage = join(stageDir, "fonts");
       mkdirSync(fontsStage, { recursive: true });
       copyDirRecursive(fontsDir, fontsStage);
+    }
+    const wallpapersDir = resolveWallpapersDir();
+    if (existsSync(wallpapersDir)) {
+      const wallpapersStage = join(stageDir, WALLPAPERS_SUBDIR);
+      mkdirSync(wallpapersStage, { recursive: true });
+      copyDirRecursive(wallpapersDir, wallpapersStage);
+    }
+    // 全局工作区指引(pc-data/AGENTS.md,引擎中立,对齐 APP 2689e753 的 ~/.agents 层):
+    // 用户亲写的指令,PC→PC 迁移必须带上。只搬四个候选名(AGENTS.MD/CLAUDE.MD 大小写
+    // 变体),不扫目录;候选清单与 agents/global-agents 同源,此处字面量列出是刻意的
+    // ——备份格式是冻结契约,不随运行时常量演化。
+    const dataRootStage = stageDir;
+    for (const name of ["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]) {
+      const src = join(dataDir, name);
+      try {
+        if (statSync(src).isFile()) copyFileSync(src, join(dataRootStage, name));
+      } catch { /* 不存在 → 跳过 */ }
     }
     onProgress?.("正在压缩...");
     if (existsSync(targetZipPath)) rmSync(targetZipPath);

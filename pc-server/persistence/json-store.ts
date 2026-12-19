@@ -80,6 +80,8 @@ async function performStateSave(): Promise<void> {
   const content = JSON.stringify({
     ...state,
     logs: undefined,
+    // 导入暂存的引擎私有条目可能很大,只在 finalize 前的内存里活一会儿,不落盘。
+    pcEngineTables: undefined,
     ...(convSqliteMigrated ? { conversations: undefined } : {}),
     ...(memoryFileSplit ? { memories: undefined, nextMemoryId: undefined } : {}),
   });
@@ -332,6 +334,9 @@ export function saveState(): void {
         // Snapshot the latest state — performStateSave reads `state` at call time, so
         // re-running it will pick up any changes that landed during the previous write.
         activeSaveStatePromise = run();
+        // 尾随写与主路径(本函数尾部)同契约:fire-and-forget,rejection 落 console——
+        // 此前漏挂 .catch,尾随写一旦拒绝即成 unhandled rejection。
+        activeSaveStatePromise.catch((err) => console.warn("saveState failed", err));
       } else {
         activeSaveStatePromise = null;
       }

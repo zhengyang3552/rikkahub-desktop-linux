@@ -19,11 +19,14 @@ import {
   Send,
   Sparkles,
   Video,
+  WandSparkles,
   Wrench,
   X,
 } from "lucide-react";
 
 import Markdown from "~/components/markdown/markdown";
+import { HighlightedCode } from "~/components/markdown/code-block";
+import { SiteFavicon } from "~/components/ui/site-favicon";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { DetailDrawer } from "~/components/detail-drawer";
@@ -33,6 +36,16 @@ import { cn } from "~/lib/utils";
 import type { TextPart as UITextPart, ToolPart as UIToolPart } from "~/types";
 
 import { workspaceToolKind } from "~/lib/workspace-tool-model";
+import { usePaneContainer } from "~/components/workspace/pane-container-context";
+import { CHAT_CONTAINER } from "~/stores/container-tabs-store";
+import {
+  buildAskUserAnswerMap,
+  normalizeAskUserQuestions,
+  parseAskUserAnswer,
+  serializeAskUserAnswer,
+  type AskUserQuestion,
+} from "@server/tools/ask-user";
+import { GENERATE_IMAGE_TOOL_NAME } from "@server/tools/generate-image-contract";
 
 import { ControlledChainOfThoughtStep } from "../chain-of-thought";
 import {
@@ -41,22 +54,32 @@ import {
   workspaceReadTitle,
   workspaceReconTitle,
 } from "./workspace-tool-part";
-import { useElapsedSeconds } from "~/hooks/use-elapsed-since";
+import { useClickActivatedScroll } from "~/hooks/use-click-activated-scroll";
+import { useToolElapsedSeconds } from "~/hooks/use-elapsed-since";
 import { AudioPart as AudioPartRenderer } from "./audio-part";
+import { PluginSourceLink, PluginSourceTag, PluginVetoNotice, readToolAttribution } from "./plugin-attribution";
 import { ImagePart as ImagePartRenderer } from "./image-part";
 import { VideoPart as VideoPartRenderer } from "./video-part";
+import { DenyReasonDialog } from "../deny-reason-dialog";
 
 interface ToolPartProps {
   tool: UIToolPart;
   loading?: boolean;
+  /** 工作区高频多步紧凑模式：除联网搜索与失败/否决诊断外，其余常规工具与已归档问答默认保持单行。 */
+  compact?: boolean;
   /** 域3-1 耗时计时基准(消息级,由 message-part.tsx 统一透传)。 */
   messageCreatedAt?: string;
   messageFinishedAt?: string | null;
+  /** 会话级"审批等待仍在挂起"(engineStatus awaiting_approval,域4-1 信号)。
+   *  pending 卡据此判定计时存活——等用户期间秒数照走是 #59 的刻意语义;重启后
+   *  遗留的死 pending 卡(挂起已不存在)按孤儿卡隐藏时长,不再无限走表。 */
+  awaitingApproval?: boolean;
   onToolApproval?: (
     toolCallId: string,
     approved: boolean,
     reason: string,
     answer?: string,
+    alwaysAllowInSession?: boolean,
   ) => void | Promise<void>;
   isFirst?: boolean;
   isLast?: boolean;
@@ -70,6 +93,7 @@ const TOOL_NAMES = {
   CLIPBOARD: "clipboard_tool",
   ASK_USER: "ask_user",
   USE_SKILL: "use_skill",
+  GENERATE_IMAGE: GENERATE_IMAGE_TOOL_NAME,
 } as const;
 
 const MEMORY_ACTIONS = {
@@ -116,20 +140,7 @@ function domainFromUrl(targetUrl: string) {
   }
 }
 
-function faviconUrl(targetUrl: string) {
-  const domain = domainFromUrl(targetUrl);
-  return domain ? `https://icons.duckduckgo.com/ip3/${encodeURIComponent(domain)}.ico` : "";
-}
-
-function googleFaviconUrl(targetUrl: string) {
-  const domain = domainFromUrl(targetUrl);
-  return domain
-    ? `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=64`
-    : "";
-}
-
 function SearchFavicon({
-  icon,
   url,
   className,
 }: {
@@ -137,51 +148,14 @@ function SearchFavicon({
   url: string;
   className?: string;
 }) {
-  const candidates = React.useMemo(
-    () =>
-      [icon, faviconUrl(url), googleFaviconUrl(url)].filter((item): item is string =>
-        Boolean(item),
-      ),
-    [icon, url],
-  );
-  const [index, setIndex] = React.useState(0);
-  const domain = domainFromUrl(url);
-
-  React.useEffect(() => {
-    setIndex(0);
-  }, [url, icon]);
-
-  // Always render the favicon on a small white tile so dark-on-dark logos (GitHub octocat,
-  // mcpservers.org, etc.) stay legible when the user is on a dark theme. Without this the
-  // black square that ships in the actual favicon disappears into the dark message card.
-  if (candidates[index]) {
-    return (
-      <span
-        className={cn(
-          "inline-flex items-center justify-center overflow-hidden rounded bg-white p-[2px]",
-          className,
-        )}
-      >
-        <img
-          alt=""
-          className="h-full w-full object-contain"
-          src={candidates[index]}
-          onError={() => setIndex((current) => current + 1)}
-        />
-      </span>
-    );
-  }
-
   return (
     <span
       className={cn(
-        "inline-flex items-center justify-center overflow-hidden rounded bg-muted",
+        "inline-flex shrink-0 items-center justify-center overflow-hidden rounded bg-[var(--ds-surface-elevated)]",
         className,
       )}
     >
-      <span className="flex h-full w-full items-center justify-center text-micro font-semibold text-muted-foreground">
-        {(domain[0] ?? "?").toUpperCase()}
-      </span>
+      <SiteFavicon urlOrDomain={url} className="size-[76%]" />
     </span>
   );
 }
@@ -275,6 +249,7 @@ function getToolIcon(toolName: string, action?: string) {
 
   if (toolName === TOOL_NAMES.ASK_USER) return MessageCircleQuestion;
   if (toolName === TOOL_NAMES.USE_SKILL) return Sparkles;
+  if (toolName === TOOL_NAMES.GENERATE_IMAGE) return WandSparkles;
 
   return Wrench;
 }
@@ -302,7 +277,10 @@ function getToolTitle(toolName: string, args: unknown, t: TFunction): string {
     return query ? t("tool_part.search_web_with_query", { query }) : t("tool_part.search_web");
   }
 
-  if (toolName === TOOL_NAMES.SCRAPE_WEB) return t("tool_part.scrape_web");
+  if (toolName === TOOL_NAMES.SCRAPE_WEB) {
+    const url = getStringField(args, "url")?.trim() ?? "";
+    return url ? t("tool_part.scrape_web_with_url", { url }) : t("tool_part.scrape_web");
+  }
   if (toolName === TOOL_NAMES.GET_TIME_INFO) return t("tool_part.get_time_info");
 
   if (toolName === TOOL_NAMES.CLIPBOARD) {
@@ -311,6 +289,12 @@ function getToolTitle(toolName: string, args: unknown, t: TFunction): string {
   }
 
   if (toolName === TOOL_NAMES.ASK_USER) return t("tool_part.ask_user_title");
+  if (toolName === TOOL_NAMES.GENERATE_IMAGE) {
+    const prompt = getStringField(args, "prompt")?.trim();
+    return prompt
+      ? t("tool_part.generate_image_with_prompt", { prompt })
+      : t("tool_part.generate_image_title");
+  }
 
   if (toolName === TOOL_NAMES.USE_SKILL) {
     const skillName = getStringField(args, "name");
@@ -330,12 +314,49 @@ function getToolTitle(toolName: string, args: unknown, t: TFunction): string {
 // 换行被转义成 \n 字面量,整段挤成一条超长单行只能横向滚动。字符串直接按原文
 // 渲染,对象保持缩进 JSON;pre-wrap + break-words 让长行折行,用足垂直空间。
 // maxHeightClass:卡片内联预览限高,抽屉里不限(外层容器自身可滚)。
+// 对象走 shiki json 高亮(字体/配色与正文代码块同源)但无外壳——工具卡不套
+// 正文代码块的卡片/头部/按钮;字符串是自然语言/命令输出,素色等宽即可。
+// 紧凑字号经 preClassName 落在 pre 本体(12px,同改造前 text-xs)。
 function JsonBlock({ value, maxHeightClass = "max-h-64" }: { value: unknown; maxHeightClass?: string }) {
-  const text = typeof value === "string" ? value : toJsonString(value);
+  const gated = maxHeightClass !== "max-h-none";
+  const { scrollActive, containerProps, bodyActivateProps } = useClickActivatedScroll({
+    enabled: gated,
+  });
+  const scrollClass = !gated
+    ? "overflow-y-auto"
+    : scrollActive
+      ? "styled-scrollbar overflow-y-auto overscroll-contain [scrollbar-gutter:stable]"
+      : "overflow-hidden [scrollbar-gutter:stable]";
+  if (typeof value !== "string") {
+    return (
+      <div
+        {...(gated ? containerProps : undefined)}
+        {...(gated ? bodyActivateProps : undefined)}
+        className={cn("min-w-0 max-w-full rounded-md border bg-muted/30", scrollClass, maxHeightClass)}
+      >
+        <HighlightedCode
+          code={toJsonString(value)}
+          language="json"
+          wrapLines
+          scrollable={false}
+          preClassName="!text-xs"
+        />
+      </div>
+    );
+  }
   return (
-    <pre className={cn("overflow-y-auto whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-3 text-xs", maxHeightClass)}>
-      {text}
-    </pre>
+    <div {...(gated ? containerProps : undefined)} className="min-w-0 max-w-full">
+      <pre
+        {...(gated ? bodyActivateProps : undefined)}
+        className={cn(
+          "whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-3 font-mono text-xs",
+          scrollClass,
+          maxHeightClass,
+        )}
+      >
+        {value}
+      </pre>
+    </div>
   );
 }
 
@@ -504,53 +525,44 @@ function ScrapeWebPreview({ content }: { content: unknown }) {
   );
 }
 
-interface AskUserQuestion {
-  id: string;
-  question: string;
-  options: string[];
+interface AskUserToolStep {
+  tool: UIToolPart;
 }
 
-function parseAskUserQuestions(args: unknown): AskUserQuestion[] {
-  try {
-    const questions = getArrayField(args, "questions");
-    return questions
-      .map((q) => {
-        if (!q || typeof q !== "object" || Array.isArray(q)) return null;
-        const record = q as Record<string, unknown>;
-        const id = typeof record.id === "string" ? record.id : "";
-        const question = typeof record.question === "string" ? record.question : "";
-        if (!id || !question) return null;
-        const rawOptions = Array.isArray(record.options) ? record.options : [];
-        const options = rawOptions.filter((o): o is string => typeof o === "string");
-        return { id, question, options } satisfies AskUserQuestion;
-      })
-      .filter((q): q is AskUserQuestion => q !== null);
-  } catch {
-    return [];
-  }
-}
-
+// ask_user 的解析/合并/序列化全部走共享模块(@server/tools/ask-user)——与后端、与 APP
+// 端逐字同源,UI 不再自带一套解析。selectionType: text 纯文本 / single 单选(chip 选中即
+// 填回文本框,可再改) / multi 多选(checkbox 切换,自定义文本追加最后,逗号合并)。
 function AskUserToolStep({
   tool,
   loading,
+  compact = false,
   messageCreatedAt,
   messageFinishedAt,
+  awaitingApproval,
   onToolApproval,
   isFirst,
   isLast,
 }: ToolPartProps) {
   const { t } = useTranslation("message");
-  const [expanded, setExpanded] = React.useState(true);
+  const [userExpanded, setUserExpanded] = React.useState<boolean | null>(null);
+  const expanded = userExpanded ?? !compact;
 
   const args = React.useMemo(() => safeJsonParse(tool.input), [tool.input]);
-  const questions = React.useMemo(() => parseAskUserQuestions(args), [args]);
-  const [answers, setAnswers] = React.useState<Record<string, string>>({});
+  const questions = React.useMemo<AskUserQuestion[]>(() => {
+    const normalized = normalizeAskUserQuestions((args as Record<string, unknown>)?.questions);
+    return "error" in normalized ? [] : normalized.questions;
+  }, [args]);
+
+  // 每题原始选择:text/single 用 customText(chip 选中写入),multi 另持 selected 集合。
+  const [drafts, setDrafts] = React.useState<Record<string, { selected: string[]; customText: string }>>({});
+  const [confirmingPartial, setConfirmingPartial] = React.useState(false);
 
   const isPending = tool.approvalState.type === "pending";
   const isAnswered = tool.approvalState.type === "answered";
 
   // 域3-1:等待用户答复的时长同样入账(等待+执行=用户体感的"这步多久"),终局定格。
-  const elapsedSeconds = useElapsedSeconds(messageCreatedAt, messageFinishedAt ?? null);
+  // 计时存活 = 消息在生成中或审批等待仍在挂起(pending 卡专属通道)。
+  const elapsedSeconds = useToolElapsedSeconds(tool, messageCreatedAt, messageFinishedAt, Boolean(loading) || (isPending && Boolean(awaitingApproval)));
 
   const firstQuestion = questions[0]?.question ?? "...";
   const title =
@@ -558,30 +570,53 @@ function AskUserToolStep({
       ? firstQuestion
       : t("tool_part.ask_user_questions_count", { count: questions.length });
 
-  const allAnswered = questions.length > 0 && questions.every((q) => answers[q.id]?.trim());
-
-  const handleSubmit = () => {
-    if (!onToolApproval || !allAnswered) return;
-    const payload = JSON.stringify({
-      answers: Object.fromEntries(questions.map((q) => [q.id, answers[q.id] ?? ""])),
-    });
-    void onToolApproval(tool.toolCallId, true, "", payload);
+  const getDraft = (id: string) => drafts[id] ?? { selected: [], customText: "" };
+  const patchDraft = (id: string, patch: Partial<{ selected: string[]; customText: string }>) => {
+    setDrafts((prev) => ({ ...prev, [id]: { ...getDraft(id), ...prev[id], ...patch } }));
+    setConfirmingPartial(false);
   };
-
-  const setAnswer = (questionId: string, value: string) => {
-    setAnswers((prev) => ({ ...prev, [questionId]: value }));
-  };
-
-  // Parse answered state for display
-  const answeredValues = React.useMemo(() => {
-    if (tool.approvalState.type !== "answered") return {};
-    try {
-      const parsed = JSON.parse(tool.approvalState.answer) as { answers?: Record<string, string> };
-      return parsed.answers ?? {};
-    } catch {
-      return {};
+  const toggleOption = (q: AskUserQuestion, option: string) => {
+    const draft = getDraft(q.id);
+    if (q.selectionType === "multi") {
+      const selected = draft.selected.includes(option)
+        ? draft.selected.filter((o) => o !== option)
+        : [...draft.selected, option];
+      patchDraft(q.id, { selected });
+    } else {
+      // single/text:chip 选中即填入文本框(用户可继续编辑),再点同一项不撤销(避免误清空)。
+      patchDraft(q.id, { customText: option });
     }
-  }, [tool.approvalState]);
+  };
+
+  const resolved = React.useMemo(
+    () => buildAskUserAnswerMap(questions, Object.fromEntries(questions.map((q) => [q.id, getDraft(q.id)]))),
+    // drafts 变化即重算;getDraft 从 drafts 派生,不列入依赖。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [questions, drafts],
+  );
+  const answeredCount = questions.filter((q) => resolved[q.id]?.trim()).length;
+  const anyAnswered = answeredCount > 0;
+  const allAnswered = questions.length > 0 && answeredCount === questions.length;
+
+  const doSubmit = () => {
+    if (!onToolApproval || !anyAnswered) return;
+    void onToolApproval(tool.toolCallId, true, "", serializeAskUserAnswer(resolved));
+  };
+  const handleSubmit = () => {
+    if (!anyAnswered) return;
+    // codex 式未答全确认:有留空时先确认,再提交(空题以空串提交)。
+    if (!allAnswered && !confirmingPartial) {
+      setConfirmingPartial(true);
+      return;
+    }
+    doSubmit();
+  };
+
+  // 历史回放:共享容错读取器解析 answered.answer(扁平契约)。
+  const answeredValues = React.useMemo(
+    () => (tool.approvalState.type === "answered" ? parseAskUserAnswer(tool.approvalState.answer) : {}),
+    [tool.approvalState],
+  );
 
   // PC 端可见性改进：pending 状态时脱离"思考链折叠步骤"的视觉壳，改用一张
   // 高显眼度的卡片直接挂在消息流里。问题在于原来的设计把整个 ask_user 都
@@ -612,50 +647,73 @@ function AskUserToolStep({
           </div>
         </div>
 
-        <div className="mt-3 space-y-3">
-          {questions.map((q) => (
-            <div key={q.id} className="space-y-2">
-              <div className="text-sm font-medium text-foreground">{q.question}</div>
-              {q.options.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {q.options.map((option) => (
-                    <button
-                      key={option}
-                      type="button"
-                      onClick={() => setAnswer(q.id, option)}
-                      className={cn(
-                        "rounded-full border px-3 py-1 text-xs transition-colors",
-                        answers[q.id] === option
-                          ? "border-primary bg-primary text-primary-foreground"
-                          : "border-primary/40 bg-background text-foreground hover:border-primary hover:bg-primary/10",
-                      )}
-                    >
-                      {option}
-                    </button>
-                  ))}
-                </div>
-              )}
-              <Input
-                value={answers[q.id] ?? ""}
-                onChange={(e) => setAnswer(q.id, e.target.value)}
-                placeholder={
-                  q.options.length > 0 ? t("tool_part.ask_user_custom_placeholder") : q.question
-                }
-                className="text-sm"
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && allAnswered) {
-                    e.preventDefault();
-                    handleSubmit();
+        <div className="mt-3 space-y-4">
+          {questions.map((q) => {
+            const draft = getDraft(q.id);
+            const isMulti = q.selectionType === "multi";
+            return (
+              <div key={q.id} className="space-y-2">
+                <div className="text-sm font-medium text-foreground">{q.question}</div>
+                {q.options.length > 0 && q.selectionType !== "text" && (
+                  <div className="flex flex-wrap gap-1.5" role={isMulti ? "group" : "radiogroup"}>
+                    {q.options.map((option) => {
+                      const active = isMulti ? draft.selected.includes(option) : draft.customText === option;
+                      return (
+                        <button
+                          key={option}
+                          type="button"
+                          role={isMulti ? "checkbox" : "radio"}
+                          aria-checked={active}
+                          onClick={() => toggleOption(q, option)}
+                          className={cn(
+                            "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-colors",
+                            active
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "border-primary/40 bg-background text-foreground hover:border-primary hover:bg-primary/10",
+                          )}
+                        >
+                          {isMulti && active && <Check className="h-3 w-3" aria-hidden />}
+                          {option}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <Input
+                  value={draft.customText}
+                  onChange={(e) => patchDraft(q.id, { customText: e.target.value })}
+                  placeholder={
+                    q.selectionType === "text" || q.options.length === 0
+                      ? q.question
+                      : isMulti
+                        ? t("tool_part.ask_user_custom_placeholder_multi")
+                        : t("tool_part.ask_user_custom_placeholder")
                   }
-                }}
-              />
-            </div>
-          ))}
+                  className="text-sm"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey && anyAnswered) {
+                      e.preventDefault();
+                      handleSubmit();
+                    }
+                  }}
+                />
+              </div>
+            );
+          })}
 
-          <div className="flex justify-end">
-            <Button size="sm" disabled={!allAnswered} onClick={handleSubmit}>
+          <div className="flex items-center justify-end gap-2">
+            {confirmingPartial && !allAnswered && (
+              <span className="mr-auto text-xs text-amber-600 dark:text-amber-500">
+                {t("tool_part.ask_user_submit_partial_confirm", {
+                  count: questions.length - answeredCount,
+                })}
+              </span>
+            )}
+            <Button size="sm" disabled={!anyAnswered} onClick={handleSubmit}>
               <Send className="mr-1.5 h-3.5 w-3.5" />
-              {t("tool_part.ask_user_submit")}
+              {confirmingPartial && !allAnswered
+                ? t("tool_part.ask_user_submit_anyway")
+                : t("tool_part.ask_user_submit")}
             </Button>
           </div>
         </div>
@@ -668,7 +726,7 @@ function AskUserToolStep({
   return (
     <ControlledChainOfThoughtStep
       expanded={expanded}
-      onExpandedChange={setExpanded}
+      onExpandedChange={setUserExpanded}
       isFirst={isFirst}
       isLast={isLast}
       active={loading}
@@ -679,7 +737,7 @@ function AskUserToolStep({
           <MessageCircleQuestion className="h-4 w-4 text-primary" />
         )
       }
-      label={<span className="text-foreground line-clamp-2 text-sm font-medium">{title}</span>}
+      label={<span className="text-foreground line-clamp-2 text-xs font-medium">{title}</span>}
       extra={elapsedSeconds !== null ? <ElapsedBadge seconds={elapsedSeconds} running={Boolean(loading)} /> : undefined}
     >
       <div className="space-y-3 w-full">
@@ -687,11 +745,7 @@ function AskUserToolStep({
           <div key={q.id} className="space-y-1.5">
             {questions.length > 1 && <div className="text-sm text-foreground">{q.question}</div>}
             {isAnswered ? (
-              <div className="text-sm text-primary">
-                {(answeredValues[q.id] ?? tool.approvalState.type === "answered")
-                  ? answeredValues[q.id] || ""
-                  : ""}
-              </div>
+              <div className="text-sm text-primary whitespace-pre-wrap">{answeredValues[q.id] ?? ""}</div>
             ) : null}
           </div>
         ))}
@@ -700,11 +754,13 @@ function AskUserToolStep({
   );
 }
 
-export function ToolPart({
+export const ToolPart = React.memo(function ToolPart({
   tool,
   loading = false,
+  compact = false,
   messageCreatedAt,
   messageFinishedAt,
+  awaitingApproval,
   onToolApproval,
   isFirst,
   isLast,
@@ -714,8 +770,10 @@ export function ToolPart({
       <AskUserToolStep
         tool={tool}
         loading={loading}
+        compact={compact}
         messageCreatedAt={messageCreatedAt}
         messageFinishedAt={messageFinishedAt}
+        awaitingApproval={awaitingApproval}
         onToolApproval={onToolApproval}
         isFirst={isFirst}
         isLast={isLast}
@@ -724,7 +782,6 @@ export function ToolPart({
   }
 
   const { t } = useTranslation("message");
-  const [expanded, setExpanded] = React.useState(true);
   const [drawerOpen, setDrawerOpen] = React.useState(false);
 
   const args = React.useMemo(() => safeJsonParse(tool.input), [tool.input]);
@@ -752,22 +809,48 @@ export function ToolPart({
   const deniedReason =
     tool.approvalState.type === "denied" ? (tool.approvalState.reason ?? "") : "";
   const isExecuted = tool.output.length > 0;
+  const attribution = React.useMemo(() => readToolAttribution(tool), [tool]);
+  const veto = attribution?.blockedBy ?? null;
+
+  // 决策③④(7.2):MCP 工具失败的结构化诊断——解析 output 里 {error} 载荷的
+  //  MCP_TOOL_FAILURE 头,渲染成内联失败块(不打断对话)。非 MCP 失败(无该前缀)为 null。
+  const mcpFailure = React.useMemo(() => {
+    for (const part of tool.output) {
+      if (part.type !== undefined) continue; // 只认历史契约的 {error} 裸载荷
+      const text = (part as { error?: unknown }).error;
+      if (typeof text !== "string" || !text.startsWith("MCP_TOOL_FAILURE ")) continue;
+      const head = text.slice(0, text.indexOf("\n") === -1 ? undefined : text.indexOf("\n"));
+      const get = (k: string) => new RegExp(`${k}=([^\\s]+)`).exec(head)?.[1];
+      const kind = get("kind") ?? "unknown";
+      const server = (() => { try { return JSON.parse(get("server") ?? `""`) as string; } catch { return ""; } })();
+      return { kind, server, retryable: get("retryable") === "true" };
+    }
+    return null;
+  }, [tool.output]);
+
+  const showMemoryPreview =
+    !compact &&
+    tool.toolName === TOOL_NAMES.MEMORY &&
+    (memoryAction === MEMORY_ACTIONS.CREATE || memoryAction === MEMORY_ACTIONS.EDIT) &&
+    Boolean(getStringField(outputContent, "content"));
+  const showMediaPreview = !compact && hasMediaOutput;
 
   const hasExtraContent =
-    (tool.toolName === TOOL_NAMES.MEMORY &&
-      (memoryAction === MEMORY_ACTIONS.CREATE || memoryAction === MEMORY_ACTIONS.EDIT) &&
-      Boolean(getStringField(outputContent, "content"))) ||
+    showMemoryPreview ||
     (tool.toolName === TOOL_NAMES.SEARCH_WEB &&
       (Boolean(getStringField(outputContent, "answer")) ||
         getArrayField(outputContent, "items").length > 0)) ||
-    (tool.toolName === TOOL_NAMES.SCRAPE_WEB && Boolean(getStringField(args, "url"))) ||
     isDenied ||
-    hasMediaOutput;
+    veto !== null ||
+    mcpFailure !== null ||
+    showMediaPreview;
 
   const canOpenDrawer = isPending || isExecuted;
   const Icon = getToolIcon(tool.toolName, memoryAction);
   // 域3-1:运行耗时(等待审批+执行=这步的真实时长),与工作区动作卡同一计时口径。
-  const elapsedSeconds = useElapsedSeconds(messageCreatedAt, messageFinishedAt ?? null);
+  // issue #59:优先用工具自己的戳(建卡→结果落地),历史数据回退消息级。计时存活 =
+  // 消息在生成中(loading 含 output 门:结果落地即终局)或审批等待仍在挂起。
+  const elapsedSeconds = useToolElapsedSeconds(tool, messageCreatedAt, messageFinishedAt, Boolean(loading) || (isPending && Boolean(awaitingApproval)));
 
   const handleApprove = async (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
@@ -775,19 +858,20 @@ export function ToolPart({
     await onToolApproval(tool.toolCallId, true, "");
   };
 
-  const handleDeny = async (event: React.MouseEvent<HTMLButtonElement>) => {
+  // 拒绝理由用应用内弹窗(与工作区工具卡同一个):原生 prompt 的标题栏写着「localhost 显示」。
+  const [denyDialogOpen, setDenyDialogOpen] = React.useState(false);
+  const handleDeny = (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     if (!onToolApproval) return;
-    const reason = window.prompt(t("tool_part.deny_reason_prompt"), "");
-    if (reason === null) return;
-    await onToolApproval(tool.toolCallId, false, reason);
+    setDenyDialogOpen(true);
   };
 
   return (
     <>
       <ControlledChainOfThoughtStep
-        expanded={expanded}
-        onExpandedChange={setExpanded}
+        expanded={drawerOpen}
+        onExpandedChange={setDrawerOpen}
+        contentVisible={hasExtraContent}
         isFirst={isFirst}
         isLast={isLast}
         active={loading}
@@ -798,9 +882,10 @@ export function ToolPart({
             <Icon className="h-4 w-4 text-primary" />
           )
         }
-        label={<span className="text-foreground line-clamp-2 text-sm font-medium">{title}</span>}
+        label={<span className="text-foreground line-clamp-2 text-xs font-medium">{title}</span>}
         extra={
           <span className="flex shrink-0 items-center gap-1.5">
+            {attribution?.pluginId ? <PluginSourceTag pluginId={attribution.pluginId} className="hidden sm:inline-flex" /> : null}
             {isPending && onToolApproval ? (
               <span className="flex items-center gap-1">
                 <Button onClick={handleDeny} size="icon-xs" type="button" variant="secondary">
@@ -818,8 +903,7 @@ export function ToolPart({
       >
         {hasExtraContent && (
           <div className="space-y-1">
-            {tool.toolName === TOOL_NAMES.MEMORY &&
-              (memoryAction === MEMORY_ACTIONS.CREATE || memoryAction === MEMORY_ACTIONS.EDIT) && (
+            {showMemoryPreview && (
                 <div className="line-clamp-3 text-muted-foreground text-xs">
                   {getStringField(outputContent, "content")}
                 </div>
@@ -846,12 +930,6 @@ export function ToolPart({
                 </>
               )}
 
-            {tool.toolName === TOOL_NAMES.SCRAPE_WEB && getStringField(args, "url") && (
-              <div className="line-clamp-2 text-muted-foreground text-xs">
-                {getStringField(args, "url")}
-              </div>
-            )}
-
             {isDenied && (
               <div className="text-destructive text-xs">
                 {deniedReason
@@ -860,7 +938,21 @@ export function ToolPart({
               </div>
             )}
 
-            {hasMediaOutput && (
+            {veto !== null && <PluginVetoNotice veto={veto} />}
+
+            {mcpFailure !== null && (
+              <div className="flex items-center gap-1.5 text-destructive text-xs">
+                <span className="size-1.5 shrink-0 rounded-full bg-destructive" />
+                <span>
+                  {t(`tool_part.mcp_failed_${mcpFailure.kind}`, {
+                    server: mcpFailure.server,
+                    defaultValue: t("tool_part.mcp_failed_unknown", { server: mcpFailure.server }),
+                  })}
+                </span>
+              </div>
+            )}
+
+            {showMediaPreview && (
               <div className="flex flex-wrap gap-1">
                 {tool.output.map((part, i) => {
                   if (part.type === "image") {
@@ -909,6 +1001,7 @@ export function ToolPart({
         title={title}
         description={t("tool_part.tool_name_label", { toolName: tool.toolName })}
       >
+        {attribution?.pluginId ? <PluginSourceTag pluginId={attribution.pluginId} className="mb-3 max-w-full text-xs" /> : null}
         {tool.toolName === TOOL_NAMES.SEARCH_WEB && isExecuted ? (
           <SearchWebPreview args={args} content={outputContent} />
         ) : tool.toolName === TOOL_NAMES.SCRAPE_WEB && isExecuted ? (
@@ -968,9 +1061,17 @@ export function ToolPart({
           </div>
         )}
       </DetailDrawer>
+      {/* 只在等待审批(或弹窗开着)时挂:长会话里每张历史工具卡都常驻一个 Dialog 是白付的开销。 */}
+      {isPending || denyDialogOpen ? (
+        <DenyReasonDialog
+          open={denyDialogOpen}
+          onOpenChange={setDenyDialogOpen}
+          onConfirm={(reason) => void onToolApproval?.(tool.toolCallId, false, reason)}
+        />
+      ) : null}
     </>
   );
-}
+});
 
 /**
  * 顶层"等待用户授权"卡片。任何处于 pending 状态的工具（ask_user 或
@@ -990,6 +1091,7 @@ export function PendingToolAttentionCard({
   loading,
   messageCreatedAt,
   messageFinishedAt,
+  awaitingApproval,
   onToolApproval,
 }: {
   tool: UIToolPart;
@@ -997,10 +1099,14 @@ export function PendingToolAttentionCard({
   /** 域3-1:pending 期间持续计时(审批等待本身就是这步的耗时)。 */
   messageCreatedAt?: string;
   messageFinishedAt?: string | null;
+  /** 见 ToolPartProps:pending 卡的计时存活信号(挂起仍在 = 等用户,照走表)。 */
+  awaitingApproval?: boolean;
   onToolApproval?: ToolPartProps["onToolApproval"];
 }) {
   const { t } = useTranslation("message");
-  const elapsedSeconds = useElapsedSeconds(messageCreatedAt, messageFinishedAt ?? null);
+  // 渲染的卡恒为 pending 态:计时存活只取决于审批等待是否仍在挂起。
+  const elapsedSeconds = useToolElapsedSeconds(tool, messageCreatedAt, messageFinishedAt, Boolean(loading) || Boolean(awaitingApproval));
+  const paneContainer = usePaneContainer();
 
   // ask_user 已经有自己的专属醒目卡片（AskUserToolStep 内部的 pending 分支），
   // 不需要再多套一层 banner。
@@ -1011,6 +1117,7 @@ export function PendingToolAttentionCard({
         loading={loading}
         messageCreatedAt={messageCreatedAt}
         messageFinishedAt={messageFinishedAt}
+        awaitingApproval={awaitingApproval}
         onToolApproval={onToolApproval}
       />
     );
@@ -1029,16 +1136,21 @@ export function PendingToolAttentionCard({
     }
   })();
 
-  const handleApprove = async () => {
+  // 插件登记的工具:卡上写明来源。第三方工具(插件工具、工作区会话里的 MCP 工具)可「此会话内总是允许」,后端只对
+  // 这两类的审批记这个免问(D32);对话模式的 MCP 工具由逐工具的「需要用户审核」决定,不给这个按钮。MCP 工具名的
+  // mcp__ 前缀见 pc-server/tools/definitions.ts。
+  const pluginId = readToolAttribution(tool)?.pluginId ?? null;
+  const canAlwaysAllow = pluginId !== null || (paneContainer !== CHAT_CONTAINER && tool.toolName.startsWith("mcp__"));
+
+  const handleApprove = async (alwaysAllowInSession = false) => {
     if (!onToolApproval) return;
-    await onToolApproval(tool.toolCallId, true, "");
+    await onToolApproval(tool.toolCallId, true, "", undefined, alwaysAllowInSession || undefined);
   };
 
-  const handleDeny = async () => {
+  const [denyDialogOpen, setDenyDialogOpen] = React.useState(false);
+  const handleDeny = () => {
     if (!onToolApproval) return;
-    const reason = window.prompt(t("tool_part.deny_reason_prompt"), "");
-    if (reason === null) return;
-    await onToolApproval(tool.toolCallId, false, reason);
+    setDenyDialogOpen(true);
   };
 
   const argsPreview = (() => {
@@ -1072,11 +1184,12 @@ export function PendingToolAttentionCard({
           <p className="text-xs text-muted-foreground">
             {t("tool_part.pending_approval_desc", { toolName: tool.toolName })}
           </p>
+          {pluginId ? <PluginSourceLink pluginId={pluginId} /> : null}
         </div>
       </div>
 
       {argsPreview && argsPreview !== "{}" ? (
-        <pre className="mt-3 max-h-40 overflow-auto rounded-md border border-border/50 bg-background/60 px-3 py-2 text-xs text-foreground">
+        <pre className="mt-3 max-h-40 overflow-auto rounded-md border border-border/50 bg-background/60 px-3 py-2 font-mono text-xs text-foreground">
           <code>{argsPreview}</code>
         </pre>
       ) : null}
@@ -1086,11 +1199,27 @@ export function PendingToolAttentionCard({
           <X className="mr-1.5 h-3.5 w-3.5" />
           {t("tool_part.pending_deny")}
         </Button>
-        <Button size="sm" onClick={handleApprove} disabled={!onToolApproval}>
+        {canAlwaysAllow ? (
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => void handleApprove(true)}
+            disabled={!onToolApproval}
+            title={t("tool_part.always_allow_hint")}
+          >
+            {t("tool_part.always_allow")}
+          </Button>
+        ) : null}
+        <Button size="sm" onClick={() => void handleApprove()} disabled={!onToolApproval}>
           <Check className="mr-1.5 h-3.5 w-3.5" />
           {t("tool_part.pending_approve")}
         </Button>
       </div>
+      <DenyReasonDialog
+        open={denyDialogOpen}
+        onOpenChange={setDenyDialogOpen}
+        onConfirm={(reason) => void onToolApproval?.(tool.toolCallId, false, reason)}
+      />
     </div>
   );
 }

@@ -4,10 +4,14 @@
 
 import type { EngineStatus, StreamHooksWithSink } from "../inference-engine/events";
 import { initWorkingSetSseGuard, markConversationRowDirty, markMessageNodeDirty, scheduleThrottledConvFlush } from "../conversations";
-import { initAppErrorBroadcast } from "../observability/app-errors";
-import type { Conversation, ConversationListInvalidateEventDto, ConversationNodeUpdateEventDto, ConversationSnapshotEventDto, ConversationTextDeltaEventDto, EngineStatusEventDto, JsonValue, MessageNode } from "../foundation/types";
+import { initAppErrorBroadcast, reportError } from "../observability/app-errors";
+import { initProviderAuthBroadcast } from "../model-providers/auth";
+import { initProviderUsageBroadcast } from "../model-providers/usage/executor";
+import type { Conversation, ConversationListInvalidateEventDto, ConversationNodeUpdateEventDto, ConversationSnapshotEventDto, ConversationTextDeltaEventDto, EngineStatusEventDto, EngineUiNotifyEventDto, EngineUiStateEventDto, JsonValue, MessageNode } from "../foundation/types";
+import type { PluginInstallProgressEventDto, PluginReinstallStateEventDto } from "../foundation/types/plugins";
 import { diffFingerprints, fingerprintNode, type NodeBroadcastFingerprint } from "./node-delta";
 import { conversationNegotiationToken } from "./snapshot-negotiation";
+import { stripAuthSecrets } from "./auth";
 import { nodeStamp, toSnapshotConversationDto } from "./snapshot-window";
 import { state } from "../persistence/json-store";
 import { sseHeaders } from "./request";
@@ -51,6 +55,12 @@ export function scheduleNodeBroadcast(conversation: Conversation, node: MessageN
   }
   if (existing.timer) return;
   existing.timer = setTimeout(() => flushNodeBroadcast(key), STREAM_BROADCAST_INTERVAL_MS - elapsed);
+}
+/** 立刻发掉这个节点挂在合帧定时器里的帧,没有挂着的就什么都不做;发增量还是关键帧照旧由指纹判定。
+ *  一轮收尾之前用(PF.5,见 orchestrator generateAnswer)。 */
+export function flushPendingNodeBroadcast(conversation: Conversation, node: MessageNode) {
+  const key = `${conversation.id}::${node.id}`;
+  if (pendingBroadcasts.get(key)?.timer) flushNodeBroadcast(key);
 }
 function clearNodeBroadcast(conversation: Conversation, node: MessageNode) {
   const key = `${conversation.id}::${node.id}`;
@@ -110,6 +120,15 @@ export function initSseWiring(): void {
   initWorkingSetSseGuard((convId) => (conversationClients.get(convId)?.size ?? 0) > 0);
   initAppErrorBroadcast((entry) => {
     broadcastTo(appClients, sseFrame("app_error", { type: "app_error", error: entry }));
+  });
+  // 订阅供应商登录进度(方案 §4.3 三态卡片):select_method/waiting_browser/
+  // waiting_device_code/exchanging/success/error/cancelled 全经此通道推给前端。
+  initProviderAuthBroadcast((event) => {
+    broadcastTo(appClients, sseFrame("provider_auth", event));
+  });
+  // 供应商用量/余额快照推送（未来状态栏/侧栏/多窗口共用同一事件流，不另开长连接）。
+  initProviderUsageBroadcast((snapshot) => {
+    broadcastTo(appClients, sseFrame("provider_usage", snapshot));
   });
 }
 const encoder = new TextEncoder();
@@ -179,7 +198,20 @@ export function openSse(
 }
 
 export function broadcastSettings() {
-  broadcastTo(appClients, sseFrame("settings", state.settings));
+  // 剥认证敏感字段(webPasswordHash):SSE 是下发前端的暴露面,与 settings GET 同一净化纪律。
+  broadcastTo(appClients, sseFrame("settings", stripAuthSecrets(state.settings)));
+  // P7.2.6:设置的每条变更路径(设置页、备份恢复)都经这里,引擎宿主进程的代理配置在这里跟上。钩子由 bootstrap()
+  // 注入(sse 不反向依赖 engines/);它自己不该抛,抛了也不能连累设置广播
+  try {
+    settingsChangedHook?.(state.settings);
+  } catch (err) {
+    reportError("internal", "info", "设置变更的后续处理失败", err);
+  }
+}
+
+let settingsChangedHook: ((settings: typeof state.settings) => void) | null = null;
+export function initSettingsChangedHook(hook: (settings: typeof state.settings) => void): void {
+  settingsChangedHook = hook;
 }
 
 // memory 事件(1.3.2):推送 MemorySnapshot 给前端记忆管理 UI + 待确认徽章。与 settings
@@ -187,6 +219,21 @@ export function broadcastSettings() {
 // §10.3)。触发时机:任何记忆增删改 / pending 入队/解决。
 export function broadcastMemoryUpdate() {
   broadcastTo(appClients, sseFrame("memory", memoryStore.getSnapshot()));
+}
+
+// mcp_health 事件(7.2):推送 MCP 连接健康快照(McpHealthSnapshot)给前端设置页状态灯。
+// 与 settings 分开——健康是内存态运行时数据,不属于配置(混入会让每次探活触发全量
+// settings 重渲染 + saveState 全量落盘)。快照由 mcp-health Supervisor 注入(见 initSseWiring
+// 同款注入模式),避免 sse → tools/mcp-health 的反向依赖。
+let mcpHealthSnapshotProvider: () => JsonValue = () => ({});
+export function initMcpHealthBroadcast(provider: () => JsonValue): void {
+  mcpHealthSnapshotProvider = provider;
+}
+export function broadcastMcpHealth() {
+  broadcastTo(appClients, sseFrame("mcp_health", mcpHealthSnapshotProvider()));
+}
+export function mcpHealthSnapshotFrame(): [string, JsonValue | object] {
+  return ["mcp_health", mcpHealthSnapshotProvider()];
 }
 
 export function broadcastList() {
@@ -213,6 +260,30 @@ export function broadcastConversation(conversation: Conversation, event = "snaps
 export function broadcastEngineStatus(conversationId: string, status: EngineStatus) {
   const payload: EngineStatusEventDto = status; // 编译期契约:EngineStatus ≡ 线上 DTO
   broadcastTo(conversationClients.get(conversationId), sseFrame("engine-status", payload));
+}
+
+// P5.5:插件界面(对话框 / 状态条目 / 挂件 / 进行中提示)的整份状态与单发通知。瞬态,连接时补发见会话流端点。
+export function broadcastEngineUi(state: EngineUiStateEventDto) {
+  broadcastTo(conversationClients.get(state.conversationId), sseFrame("engine-ui", state));
+}
+
+export function broadcastEngineNotify(notice: EngineUiNotifyEventDto) {
+  broadcastTo(conversationClients.get(notice.conversationId), sseFrame("engine-notify", notice));
+}
+
+export function broadcastPluginInstallProgress(event: PluginInstallProgressEventDto) {
+  broadcastTo(appClients, sseFrame("plugin_install_progress", event));
+}
+
+let pluginReinstallState: PluginReinstallStateEventDto = { pluginIds: [] };
+
+export function setPluginReinstallState(pluginIds: string[]) {
+  pluginReinstallState = { pluginIds };
+  broadcastTo(appClients, sseFrame("plugin_reinstall_state", pluginReinstallState));
+}
+
+export function pluginReinstallStateFrame(): [string, JsonValue | object] {
+  return ["plugin_reinstall_state", pluginReinstallState];
 }
 
 // ===== H-b(专题2):流式增量帧 =====

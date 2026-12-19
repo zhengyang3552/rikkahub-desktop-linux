@@ -7,6 +7,10 @@
 import type {
   AsrProvider,
   Model as ServerModel,
+  ModelReasoningControlMode,
+  ModelReasoningOverride,
+  ReasoningEffortLevel,
+  ReasoningSelectionLevel,
   TtsProvider,
 } from "@server/foundation/types";
 import type { Settings as ServerSettings } from "@server/foundation/types/settings";
@@ -17,9 +21,13 @@ export type {
   MemoryEntry,
   MemorySettings,
   MemorySnapshot,
+  ModelReasoningControlMode,
+  ModelReasoningOverride,
   PendingEntry,
   ProxyConfig,
   ProxyMode,
+  ReasoningEffortLevel,
+  ReasoningSelectionLevel,
   S3Config,
   WebDavConfig,
   WriteStrategy,
@@ -38,6 +46,8 @@ export interface DisplaySetting {
   showModelIcon?: boolean;
   showModelName: boolean;
   showTokenUsage: boolean;
+  /** PC-only:在消息链接中显示站点/品牌图标（默认开启）。已在 pcOnlyDisplayFields 清单剥离。 */
+  showMessageLinkIcons?: boolean;
   showThinkingContent: boolean;
   autoCloseThinking: boolean;
   codeBlockAutoWrap: boolean;
@@ -64,6 +74,10 @@ export interface DisplaySetting {
   chatFontFamilyCjkCss?: string;
   pasteLongTextAsFile: boolean;
   pasteLongTextThreshold: number;
+  /** 朗读过滤:只读引号内台词(跳过旁白/动作)。byte-match Android displaySetting。 */
+  ttsOnlyReadQuoted?: boolean;
+  /** 朗读过滤:跳过中英文括号内的注释/语气说明。byte-match Android displaySetting。 */
+  ttsOnlyReadOutsideBrackets?: boolean;
   /** User-resizable chat input min-height in px (null = default). PC-only. */
   chatInputHeight?: number | null;
   /** 专题8:UI 主题与语言的权威存储(原在 localStorage,按 origin 隔离,改端口即丢)。
@@ -72,7 +86,45 @@ export interface DisplaySetting {
   colorTheme?: string;
   userThemes?: { id: string; name: string; css: { light: string; dark: string } }[];
   language?: string;
+  /** PC-only:离线预烘焙背景壁纸配置(仅存轻量文件名与 OKLCH 色彩基因,位图存 files/wallpapers/)。 */
+  wallpaper?: WallpaperSetting | null;
+  /** PC-only:GitHub Star 邀请 Toast 的永久已处理标记(关闭/已点亮/预检已 Star 均写 true),
+   *  已在 pcOnlyDisplayFields 剥离清单,导出安卓不可见。 */
+  githubStarPromptDismissed?: boolean;
   [key: string]: unknown;
+}
+
+export type WallpaperMode = "glass" | "pane";
+
+export interface WallpaperPalette {
+  avgRgb: [number, number, number];
+  hue: number;
+  chroma: number;
+  accentHue: number;
+  accentChroma: number;
+  globalLuminance: number;
+  centerLuminance: number;
+  centerStd: number;
+  /** 中央标题区亮度 P90-P10 极差(识别黑白高频动漫线稿/强反差照片,自动启用标题光晕与文件夹微晶衬底)。 */
+  centerSpread?: number;
+  /** 顶栏左上品牌区与右上窗控区独立亮度采样(解决斜向阴阳分割壁纸顶栏左右明暗悬殊导致单侧隐形)。 */
+  topLeftLuminance?: number;
+  topRightLuminance?: number;
+}
+
+export interface WallpaperSetting {
+  /** 配置契约版本(v3 起默认启用智能同调 + 48% 高透空间光学 + 纯环境底色去粉染修复)。 */
+  schemaVersion?: number;
+  id: string;
+  name: string;
+  enabled: boolean;
+  mode: WallpaperMode;
+  sharpFile: string;
+  blurFile: string;
+  tintStrength: number;
+  cardOpacity: number;
+  autoThemeSync: boolean;
+  palette: WallpaperPalette;
 }
 
 export interface AssistantTag {
@@ -129,9 +181,10 @@ export interface AssistantProfile {
   mcpToolOverrides?: Record<string, Record<string, McpToolOverride>>;
   modeInjectionIds?: string[];
   lorebookIds?: string[];
+  /** 本助手启用的引擎插件 id(插件记录在 Settings.enginePlugins;PC-only,导出给 APP 时剥离)。 */
+  enginePluginIds?: string[];
   allowConversationSystemPrompt?: boolean;
-  // 专题9:独立对话提示词注入(对齐安卓 Assistant.allowConversationPromptInjection)。
-  // 开启后 modeInjectionIds/lorebookIds 的生效来源改为会话上的同名字段。
+  // 与 APP 共用的助手字段,界面不再提供开关(会话层选择成为常态,D19);只为备份往返保留。
   allowConversationPromptInjection?: boolean;
   name: string;
   systemPrompt?: string;
@@ -238,7 +291,43 @@ export interface ProviderModel {
    * Existing/back-compat models (no flag) are treated as fetched → locked.
    */
   manuallyAdded?: boolean;
+  /**
+   * User-configured context window (tokens). `undefined` = auto-detect from catalog/bundled defaults;
+   * positive integer = explicit override (takes precedence in both chat gauge and workspace compaction).
+   * Matches Android `Model.contextLength`.
+   */
+  contextLength?: number;
+  /** PC-only: 用户手动覆盖的思考控制方式与合法挡位子集(undefined = 自动识别)。 */
+  reasoningOverride?: ModelReasoningOverride;
+  /** PC-only: 用户显式手动关闭的能力集合(如 ["REASONING"])。 */
+  disabledAbilities?: ModelAbility[];
   [key: string]: unknown;
+}
+
+export interface ModelReasoningSpecInfo {
+  supported: boolean;
+  dialect: string;
+  selectableLevels: ReasoningSelectionLevel[];
+  effortLevels: ReasoningEffortLevel[];
+  canDisable: boolean;
+  isBudgetStyle: boolean;
+  source: string;
+  host?: string;
+  autoMode: ModelReasoningControlMode;
+  autoEffortLevels: ReasoningEffortLevel[];
+  autoCanDisable: boolean;
+  autoSelectableLevels: ReasoningSelectionLevel[];
+  autoSource: string;
+}
+
+export interface ModelSpecResponse {
+  contextLimit: number | null;
+  source: string;
+  autoContextLimit: number | null;
+  autoSource: string;
+  inferredAbilities?: ModelAbility[];
+  inferredInputModalities?: ModelModality[];
+  reasoning: ModelReasoningSpecInfo;
 }
 
 export interface ProviderProfile {
@@ -248,10 +337,51 @@ export interface ProviderProfile {
   models: ProviderModel[];
   promptCaching?: boolean;
   promptCacheTtl?: "5m" | "1h";
+  /** Claude 格式的 API Key 行与 Claude 订阅 — 「缓存预热」,三态,不填按端点取默认(prompt-cache-defaults.ts)。 */
+  promptCacheWarming?: boolean;
   /** OpenAI providers only — 请求附带 prompt_cache_key=会话ID 提高官方端缓存命中(专题12),默认关。 */
   promptCacheKey?: boolean;
   /** OpenAI providers only — 是否在历史回放里把 reasoning_content 回传给上游（默认开启）。对齐安卓 e63d017。 */
   includeHistoryReasoning?: boolean;
+  /** Google providers only — 走 Interactions API(POST /interactions,无状态 step 回传;
+   *  thought/function_call 签名保真续轮)。默认关 = generateContent。对齐安卓 2cd62ad2。 */
+  useInteractionsApi?: boolean;
+  /** 供应商级自定义请求头(对齐安卓 ProviderSetting.customHeaders,#1952):对该供应商全部
+   *  请求生效,优先级最低——助手/模型层同名头覆盖。条目 {name,value} 与安卓一致。 */
+  customHeaders?: CustomHeader[];
+  /** 订阅制登录:缺省 "apiKey";"oauth" 时凭证在服务端,前端只见 oauthStatus 安全视图。 */
+  authMode?: "apiKey" | "oauth";
+  /** 余额查询专用密钥(可选,PC-only):供应商的余额接口要求与聊天不同的凭据时填
+   *  (如 OpenRouter 的 Management Key)。空 = 用主 API Key。仅余额线路生效。 */
+  balanceApiKey?: string;
+  /** 套餐额度查询(窗口轴,PC-only):订阅/编程套餐的百分比多窗口读数,后端探针体系
+   *  自动探测;enabled:false 关闭,adapter 手动指定探针,credentials 存探针附加凭据
+   *  (如智谱团队版组织/项目、火山 AK/SK)。与余额(金额)两轴独立。 */
+  usageOption?: {
+    /** "auto"（缺省）= 全自动识别；"custom" = 用户自定义路径与 JSON 表达式；"off" = 关闭该供应商一切查账。 */
+    mode?: "auto" | "custom" | "off";
+    /** 历史字段兼容：旧版 enabled === false 等价于 mode === "off"。 */
+    enabled?: boolean;
+    /** 历史字段兼容：仅向后兼容旧 state 中手选过 zhipu-coding-plan-team 等探针的行。 */
+    adapter?: string;
+    /** 专属可选附加凭据（火山 AK/SK、智谱团队组织/项目 ID、NewAPI 系统访问令牌/User ID）。 */
+    credentials?: Record<string, string>;
+  };
+  /** 所属预置目录项的固定 UUID(多开同族识别与删后原位恢复)。 */
+  presetId?: string;
+  /** 订阅供应商的 OAuth flow 标识(多开订阅未登录阶段识别)。 */
+  oauthFlow?: string;
+  /** 订阅登录状态(stripAuthSecrets 剥 credential 后的安全视图,永不含 token)。
+   *  未登录的订阅行也带视图(signedIn:false):登录卡要首登前就能挂「仅工作区/合规」提示。 */
+  oauthStatus?: {
+    signedIn: boolean;
+    flow: string;
+    signedInAt: number;
+    expiresAt?: number;
+    accountId?: string;
+    /** false = 仅工作区(Claude Pro/Max):不进聊天模型选择器,登录卡挂合规提示。 */
+    chatCapable?: boolean;
+  };
   [key: string]: unknown;
 }
 

@@ -11,6 +11,9 @@ import { ConversationSidebar } from "~/components/conversation-sidebar";
 import { ConversationEmptyState } from "~/components/extended/conversation";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { ChatInput } from "~/components/input/chat-input";
+import { VoiceModeBanner } from "~/components/input/voice-mode-banner";
+import { useVoiceModeState, voiceMode } from "~/lib/voice/voice-mode";
+import { MessageQueuePanel } from "~/components/input/message-queue-panel";
 import { GlobalDropZone } from "~/components/global-drop-zone";
 import { ChatMessage } from "~/components/message/chat-message";
 import { CompactionDivider } from "~/components/message/compaction-divider";
@@ -30,6 +33,7 @@ import { Input } from "~/components/ui/input";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "~/components/ui/resizable";
 import { TypingIndicator } from "~/components/ui/typing-indicator";
 import { Textarea } from "~/components/ui/textarea";
+import { Collapse } from "~/components/ui/collapse";
 import {
   Select,
   SelectContent,
@@ -41,21 +45,27 @@ import { SidebarInset, SidebarProvider, SidebarTrigger, useSidebar } from "~/com
 import { useIsMobile } from "~/hooks/use-mobile";
 import { useAvailableCommands } from "~/hooks/use-available-commands";
 import { useConversationList } from "~/hooks/use-conversation-list";
-import { onHotkeyAction, type HotkeyBusAction } from "~/lib/hotkey-events";
+import { emitHotkeyAction, onHotkeyAction, type HotkeyBusAction } from "~/lib/hotkey-events";
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
+import { useSmoothVirtuosoFollow } from "~/hooks/use-smooth-virtuoso-follow";
+import { createClientCommandExecutors, type SlashCommandComposer, type SlashCommandExecutor } from "~/lib/client-commands";
+import { extractErrorMessage } from "~/lib/error";
 import type { SlashCommandDto } from "~/lib/slash-commands";
+import { openSettings } from "~/components/settings/settings-link";
 import {
   convertConversationToMarkdown,
   safeMarkdownFilename,
 } from "~/lib/export-markdown";
 import { exportTextFile } from "~/lib/export-file";
 import { refreshSettingsStore } from "~/lib/settings-sync";
-import { cn } from "~/lib/utils";
+import { cn, scrollBehavior } from "~/lib/utils";
+import { conversationTitleOrEmpty } from "~/lib/display";
 import { isCompactionBoundaryMessage } from "~/lib/compaction";
 import api, { ApiError } from "~/services/api";
 import { useChatInputStore } from "~/stores";
 import {
   evictConversations,
+  useConversationEngineStatus,
   useConversationEntry,
   useConversationStore,
 } from "~/stores/conversation-store";
@@ -63,18 +73,32 @@ import {
   ensureFullConversationDetail,
   loadOlderConversationNodes,
   refreshConversation,
-  setConversationStreamAttention,
+  retainConversationStreamAttention,
   useConversationSubscription,
+  warmConversationStream,
 } from "~/stores/conversation-stream";
 import { WorkbenchHost } from "~/components/workbench/workbench-host";
+import { WorkspaceFilesButton } from "~/components/input/workspace-files-button";
 import { ContainerPlusMenu } from "~/components/workspace/container-plus-menu";
 import { ContainerTabBar } from "~/components/workspace/container-tab-bar";
-import { WindowControlsBar } from "~/components/window-controls";
+import { SidebarBrandRow } from "~/components/sidebar-brand";
+import { useActiveWallpaperMode } from "~/components/theme-provider";
+import {
+  AppShellWallpaperUnderlay,
+  WallpaperPaneStageUnderlay,
+} from "~/components/wallpaper-underlay";
+import { WindowControlsBar, windowDragRegionProps } from "~/components/window-controls";
 import { ConversationTabStrip } from "~/components/workspace/conversation-tab-strip";
 import { EngineStatusBar } from "~/components/workspace/engine-status-bar";
+import { EnginePluginPanel } from "~/components/workspace/engine-plugin-panel";
 import { PaneContainerProvider } from "~/components/workspace/pane-container-context";
 import { WorkspaceEmptyState } from "~/components/workspace/workspace-empty-state";
 import { useCompressStore, useConversationCompressing } from "~/stores/compress-store";
+import {
+  useConversationEditingSession,
+  useEditingStore,
+  type EditingSession,
+} from "~/stores/editing-store";
 import { useWorkspaceStore } from "~/stores/workspace-store";
 import {
   CHAT_CONTAINER,
@@ -86,6 +110,7 @@ import {
   useContainerTabsStore,
 } from "~/stores/container-tabs-store";
 import { useTabDragStore } from "~/stores/tab-drag-store";
+import { confirmDialog } from "~/stores/confirm-store";
 import {
   useWorkbench,
   useWorkbenchController,
@@ -102,6 +127,7 @@ import {
 import {
   ArrowDown,
   Check,
+  ChevronDown,
   ListChecks,
   Loader2,
   MessageSquare,
@@ -112,87 +138,16 @@ import { EmptyGreeting } from "~/components/empty-greeting";
 import type { GroupImperativeHandle, PanelImperativeHandle } from "react-resizable-panels";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { recordPromptSent } from "~/components/github-star-prompt";
 import { v4 as uuidv4 } from "uuid";
 import i18n from "~/i18n";
+import { PresenceSurface } from "~/components/ui/motion";
+import { MOTION_DURATION_MS, prefersReducedMotion } from "~/lib/motion";
 import { TtsPlayBar } from "~/components/tts-play-bar";
 
 interface SelectedNodeMessage {
   node: MessageNodeDto;
   message: MessageNodeDto["messages"][number];
-}
-
-function ConversationSystemPromptButton({
-  value,
-  onSave,
-}: {
-  value: string | null | undefined;
-  onSave: (value: string) => Promise<void>;
-}) {
-  const [expanded, setExpanded] = React.useState(false);
-  const [draft, setDraft] = React.useState(value ?? "");
-  const [saving, setSaving] = React.useState(false);
-  const hasCustomPrompt = Boolean(value?.trim());
-  const { t } = useTranslation("page");
-
-  React.useEffect(() => {
-    setDraft(value ?? "");
-  }, [value]);
-
-  const save = async (nextValue: string) => {
-    setSaving(true);
-    try {
-      await onSave(nextValue);
-      setExpanded(false);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <div className="flex w-full flex-col items-center px-4 py-2">
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        className="h-8 gap-1.5 text-xs"
-        onClick={() => setExpanded((current) => !current)}
-      >
-        <Pencil className="size-3.5" />
-        <span>
-          {hasCustomPrompt
-            ? t("conversations.custom_prompt.button_active")
-            : t("conversations.custom_prompt.button")}
-        </span>
-      </Button>
-      {expanded ? (
-        <div className="mt-2 w-full max-w-3xl space-y-2">
-          <Textarea
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            className="min-h-28 resize-y"
-            placeholder={t("conversations.custom_prompt.placeholder")}
-          />
-          <div className="flex justify-end gap-2">
-            {hasCustomPrompt ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                disabled={saving}
-                onClick={() => void save("")}
-              >
-                {t("conversations.custom_prompt.clear")}
-              </Button>
-            ) : null}
-            <Button type="button" size="sm" disabled={saving} onClick={() => void save(draft)}>
-              {saving ? <Loader2 className="size-4 animate-spin" /> : null}
-              {t("conversations.custom_prompt.save")}
-            </Button>
-          </div>
-        </div>
-      ) : null}
-    </div>
-  );
 }
 
 const EDIT_DRAFT_ATTACHMENT_MARK = "__from_message_attachment";
@@ -203,14 +158,26 @@ const EMPTY_SUGGESTIONS: string[] = [];
 // 新的组件类型,Header/Footer 被反复卸载重挂 → 尺寸重测(skipAnimationFrameIn-
 // ResizeObserver 下同帧同步)→ rangeChanged → setState → 再渲染 → 又是新类型……
 // 嵌套更新超 50 次即 React #185 白屏(桌面端快速切换会话高发,崩溃栈实锤 rangeChanged)。
-const VirtuosoListPadding = () => <div className="h-4" />;
-const VIRTUOSO_COMPONENTS = { Header: VirtuosoListPadding, Footer: VirtuosoListPadding };
+const VirtuosoListHeader = () => <div className="h-4" />;
+interface TimelineVirtuosoContext {
+  /** 底部留白即提词器跑道：静息 16px；流式期间由跟随引擎临时加高、收尾时无感收回。 */
+  runwayRef: (el: HTMLDivElement | null) => void;
+}
+const VirtuosoListFooter = ({ context }: { context?: TimelineVirtuosoContext }) => (
+  <div ref={context?.runwayRef} className="h-4" />
+);
+const VIRTUOSO_COMPONENTS = { Header: VirtuosoListHeader, Footer: VirtuosoListFooter };
+const followOutputWhenAtBottom = (atBottom: boolean) => (atBottom ? ("auto" as const) : false);
 const COMPRESS_TOKEN_OPTIONS = [500, 1000, 2000, 4000];
-// 工作台面板宽度(占横向组宽的百分比)。注意 react-resizable-panels v4 的数字按像素
-// 解析,百分比必须传字符串(如 "36%")。
-const WORKBENCH_DEFAULT_WIDTH_PCT = 36;
-const WORKBENCH_MIN_WIDTH_PCT = 20;
+// 工作台面板两段式渐进宽度(占横向组宽的百分比):
+//   compact(25%):仅浏览文件树时保持紧凑窄栏,把宽敞空间留给主对话;
+//   expanded(38%):点开文件检视或代码块预览时自动平滑展宽。
+// 注意 react-resizable-panels v4 的数字按像素解析,百分比必须传字符串(如 "25%")。
+const WORKBENCH_COMPACT_WIDTH_PCT = 25;
+const WORKBENCH_EXPANDED_WIDTH_PCT = 38;
+const WORKBENCH_MIN_WIDTH_PCT = 18;
 const COMPRESS_KEEP_OPTIONS = [0, 16, 32, 64];
+const TRANSLATION_LANGUAGE_KEY = "rikkahub:translate-language";
 const TRANSLATION_LANGUAGES = [
   { value: "zh-CN" },
   { value: "zh-TW" },
@@ -229,18 +196,24 @@ interface EditDraft {
   textPartIndex: number | null;
 }
 
-interface EditingSession {
-  messageId: string;
-  sourceParts: UIMessagePart[];
-  textPartIndex: number | null;
-}
-
 // 侧栏收起(offcanvas 全隐)或移动端时,正文列顶行需要一个展开入口;
 // 常态下折叠按钮在侧栏头部(前端重构A1,明暗切换同步迁往侧栏底部)。
 function CollapsedSidebarTrigger() {
   const { isMobile, state } = useSidebar();
-  if (!isMobile && state !== "collapsed") return null;
-  return <SidebarTrigger className="pointer-events-auto relative z-50 mb-1" />;
+  const visible = isMobile || state === "collapsed";
+  return (
+    <div
+      className={cn(
+        "flex shrink-0 items-end overflow-hidden transition-[width,opacity,scale] ease-(--ds-ease-soft)",
+        visible
+          ? "w-7 scale-100 opacity-100 duration-(--ds-duration-base)"
+          : "pointer-events-none w-0 scale-90 opacity-0 duration-(--ds-duration-fast)",
+      )}
+      inert={!visible || undefined}
+    >
+      <SidebarTrigger className="pointer-events-auto relative z-50 mb-1" />
+    </div>
+  );
 }
 
 function createHomeDraftId() {
@@ -255,17 +228,47 @@ function truncatePreviewText(value: string, maxLength = 48): string {
   return `${value.slice(0, maxLength)}...`;
 }
 
+/**
+ * O(maxLength) 提取首部非空白预览摘要：仅扫描前几十个字符即提前终止，
+ * 避免流式期间每次 SSE 增量对上万字 reasoning / text 执行全文 `.trim().replace(/\s+/g, " ")`。
+ */
+function extractLeadingPreview(value: string, maxLength = 48): string | null {
+  const len = value.length;
+  let i = 0;
+  while (i < len && /\s/.test(value[i]!)) {
+    i += 1;
+  }
+  if (i >= len) return null;
+
+  let out = "";
+  let inWs = false;
+  while (i < len) {
+    const ch = value[i]!;
+    if (/\s/.test(ch)) {
+      inWs = true;
+    } else {
+      if (inWs) {
+        if (out.length >= maxLength) return `${out}...`;
+        out += " ";
+        inWs = false;
+      }
+      if (out.length >= maxLength) return `${out}...`;
+      out += ch;
+    }
+    i += 1;
+  }
+  return out;
+}
+
 function getQuickJumpPreview(
   message: MessageDto,
   t: (key: string, options?: Record<string, unknown>) => string,
 ): string {
-  const textPreview = message.parts
-    .filter((part): part is Extract<UIMessagePart, { type: "text" }> => part.type === "text")
-    .map((part) => part.text.trim())
-    .find((text) => text.length > 0);
-
-  if (textPreview) {
-    return truncatePreviewText(textPreview.replace(/\s+/g, " "));
+  for (const part of message.parts) {
+    if (part.type === "text") {
+      const preview = extractLeadingPreview(part.text);
+      if (preview) return preview;
+    }
   }
 
   const fallbackPart = message.parts.find(Boolean);
@@ -284,10 +287,10 @@ function getQuickJumpPreview(
             name: truncatePreviewText(fallbackPart.fileName.trim(), 32),
           })
         : t("conversations.preview.document");
-    case "reasoning":
-      return fallbackPart.reasoning.trim().length > 0
-        ? truncatePreviewText(fallbackPart.reasoning.trim().replace(/\s+/g, " "))
-        : t("conversations.preview.thinking");
+    case "reasoning": {
+      const reasoningPreview = extractLeadingPreview(fallbackPart.reasoning);
+      return reasoningPreview ?? t("conversations.preview.thinking");
+    }
     case "tool":
       return fallbackPart.toolName.trim().length > 0
         ? t("conversations.preview.tool_with_name", {
@@ -296,6 +299,8 @@ function getQuickJumpPreview(
         : t("conversations.preview.tool_call");
     case "loading":
       return t("conversations.preview.thinking");
+    case "notice":
+      return extractLeadingPreview(fallbackPart.title) ?? "";
     case "text":
       return t("conversations.preview.empty_message");
   }
@@ -474,13 +479,16 @@ function useDraftInputController({
     if (parts.length === 0) return;
 
     if (activeId) {
+      // 单端点 StartOrSteer:占用与否由服务端裁决(空闲=落库点火;生成中=排队并在下一模型
+      // 请求边界注入,不打断在跑生成)。前端不再按 SSE 滞后的 isGenerating 选端点——快速连发
+      // 时那会误判空闲、掐掉自己刚点火的生成。
       await api.post<{ status: string }>(`conversations/${activeId}/messages`, { parts });
       clearDraft(draftKey);
+      void recordPromptSent();
       return;
     }
 
     const conversationId = uuidv4();
-    setHomeDraftId(createHomeDraftId());
 
     // Send the message BEFORE setting activeId so the detail fetcher doesn't race
     // (`POST /messages` calls ensureConversation on the server; only then does the
@@ -488,11 +496,29 @@ function useDraftInputController({
     // 双层标签(M2-1):新会话归属发起它的那一列的容器——工作区容器时把 workspaceId
     // 一并送给 ensureConversation,服务端据此挂载工作区工具与提示词段。并排后必须用
     // 列的容器而不是全局激活容器,否则在非聚焦列发第一句会挂到邻列的工作区上。
-    await api.post<{ status: string }>(
-      `conversations/${conversationId}/messages`,
-      container !== CHAT_CONTAINER ? { parts, workspaceId: container } : { parts },
-    );
+    // 左下角在发出前改过的拓展选择一并带上,作这个会话的初值(D19)。
+    const extensionSelection = useChatInputStore.getState().extensionDrafts[draftKey];
+    const sentDraft = useChatInputStore.getState().drafts[draftKey];
+    await api.post<{ status: string }>(`conversations/${conversationId}/messages`, {
+      parts,
+      ...(container !== CHAT_CONTAINER ? { workspaceId: container } : {}),
+      ...(extensionSelection ? { extensionSelection } : {}),
+    });
+    void recordPromptSent();
+    // 换新草稿键放在请求成功之后:失败时(网络断开、工作区已删)输入框里的内容还在原地。
+    // 请求途中接着打的字不跟着发出去的那份一起清掉,带到新会话的输入框里。
+    const draftNow = useChatInputStore.getState().drafts[draftKey];
+    setHomeDraftId(createHomeDraftId());
     clearDraft(draftKey);
+    if (draftNow && sentDraft && draftNow !== sentDraft) {
+      const extraText = draftNow.text.startsWith(sentDraft.text)
+        ? draftNow.text.slice(sentDraft.text.length).trimStart()
+        : draftNow.text;
+      const extraParts = draftNow.parts.filter((part) => !sentDraft.parts.includes(part));
+      if (extraText) setDraftText(conversationId, extraText);
+      if (extraParts.length > 0) addDraftParts(conversationId, extraParts);
+    }
+    useChatInputStore.getState().clearExtensionDraft(draftKey);
     useContainerTabsStore.getState().openConversation(container, conversationId);
 
     setActiveId(conversationId);
@@ -500,6 +526,7 @@ function useDraftInputController({
     refreshList();
   }, [
     activeId,
+    addDraftParts,
     clearDraft,
     container,
     draftKey,
@@ -507,6 +534,7 @@ function useDraftInputController({
     navigate,
     refreshList,
     setActiveId,
+    setDraftText,
     setHomeDraftId,
   ]);
 
@@ -557,9 +585,20 @@ interface ChatInputAreaProps {
   onStop?: () => Promise<void> | void;
   onExportConversation?: (includeReasoning: boolean) => void;
   onCompressConversation?: () => void;
+  /** 语音模式开关(仅当选中的 ASR 服务支持 server-VAD 时传入;否则输入区不显示入口)。 */
+  onToggleVoiceMode?: () => void;
+  voiceModeActive?: boolean;
   slashCommands?: SlashCommandDto[];
-  onSlashCommand?: (name: string, argument: string) => Promise<boolean | void> | boolean | void;
+  onSlashCommand?: (
+    command: SlashCommandDto,
+    argument: string,
+    composer: SlashCommandComposer,
+  ) => Promise<boolean | void> | boolean | void;
   getOptimizeContext?: () => string;
+  /** 提示词优化回退用的当前会话 id(未配置优化模型时后端用它回退会话模型)。 */
+  conversationId?: string | null;
+  /** 队列预览插槽(由父级构造,渲染进输入卡片内顶端)。 */
+  queueSlot?: React.ReactNode;
 }
 
 const ChatInputArea = React.memo(function ChatInputArea({
@@ -575,12 +614,17 @@ const ChatInputArea = React.memo(function ChatInputArea({
   onStop,
   onExportConversation,
   onCompressConversation,
+  onToggleVoiceMode,
+  voiceModeActive,
   slashCommands,
   onSlashCommand,
   getOptimizeContext,
+  conversationId,
+  queueSlot,
 }: ChatInputAreaProps) {
   const setText = useChatInputStore((state) => state.setText);
   const addParts = useChatInputStore((state) => state.addParts);
+  const replacePartAt = useChatInputStore((state) => state.replacePartAt);
   const removePartAt = useChatInputStore((state) => state.removePartAt);
   const draft = useChatInputStore(
     React.useCallback((state) => (draftKey ? state.drafts[draftKey] : undefined), [draftKey]),
@@ -601,6 +645,13 @@ const ChatInputArea = React.memo(function ChatInputArea({
       addParts(draftKey, parts);
     },
     [addParts, draftKey],
+  );
+  const handleReplacePart = React.useCallback(
+    (index: number, part: UIMessagePart) => {
+      if (!draftKey) return;
+      replacePartAt(draftKey, index, part);
+    },
+    [draftKey, replacePartAt],
   );
   const handleRemovePart = React.useCallback(
     (index: number) => {
@@ -624,14 +675,20 @@ const ChatInputArea = React.memo(function ChatInputArea({
       onSuggestionClick={onSuggestionClick}
       onCancelEdit={onCancelEdit}
       shouldDeleteFileOnRemove={shouldDeleteFileOnRemove}
+      onReplacePart={handleReplacePart}
       onRemovePart={handleRemovePart}
       onSend={onSend}
       onStop={onStop}
       onExportConversation={onExportConversation}
       onCompressConversation={onCompressConversation}
+      onToggleVoiceMode={onToggleVoiceMode}
+      voiceModeActive={voiceModeActive}
       slashCommands={slashCommands}
       onSlashCommand={onSlashCommand}
       getOptimizeContext={getOptimizeContext}
+      conversationId={conversationId}
+      draftKey={draftKey}
+      queueSlot={queueSlot}
     />
   );
 });
@@ -688,9 +745,58 @@ const QuickJumpOverlay = React.forwardRef<
   );
 });
 
+/** 消息行的入场:挂载那一刻决定播不播,之后记为已知(滚出视口被回收、再滚回来不重播)。
+ *  新的一轮从下方浮上来;同一节点换了内容(切分支、重新生成)只就地淡入——那是横向换版本,
+ *  不是新消息从底部来。 */
+function MessageRow({
+  messageId,
+  nodeId,
+  role,
+  knownIds,
+  className,
+  children,
+  id,
+}: {
+  messageId: string;
+  nodeId: string;
+  role: string;
+  knownIds: Set<string>;
+  className?: string;
+  children: React.ReactNode;
+  id: string;
+}) {
+  const [enter] = React.useState<"user" | "assistant" | "fade" | null>(() =>
+    knownIds.has(messageId)
+      ? null
+      : knownIds.has(nodeId)
+        ? "fade"
+        : role === "USER"
+          ? "user"
+          : "assistant",
+  );
+  React.useEffect(() => {
+    knownIds.add(messageId);
+    knownIds.add(nodeId);
+  }, [knownIds, messageId, nodeId]);
+  return (
+    <div
+      id={id}
+      className={cn(
+        className,
+        enter === "user" && "rk-msg-enter-user",
+        enter === "assistant" && "rk-msg-enter-assistant",
+        enter === "fade" && "rikkahub-animate-fade-in",
+      )}
+    >
+      {children}
+    </div>
+  );
+}
+
 const ConversationTimeline = React.memo(
   ({
     activeId,
+    active = true,
     isHomeRoute,
     settings,
     contentClassName,
@@ -703,6 +809,8 @@ const ConversationTimeline = React.memo(
     onToolApproval,
   }: {
     activeId: string | null;
+    /** 是否是窗格当前显示的那一份(见 RetainedTimelines;隐藏的保活实例不抢流式注意力、不响应 ?msg=)。 */
+    active?: boolean;
     isHomeRoute: boolean;
     settings: Settings | null;
     contentClassName?: string;
@@ -717,6 +825,7 @@ const ConversationTimeline = React.memo(
       approved: boolean,
       reason: string,
       answer?: string,
+      alwaysAllowInSession?: boolean,
     ) => Promise<void>;
   }) => {
     const { t } = useTranslation("page");
@@ -749,14 +858,27 @@ const ConversationTimeline = React.memo(
     const detailLoading = (entry?.subscribing ?? false) && detail === null;
     const detailError = entry?.error ?? null;
     const isGenerating = detail?.isGenerating ?? false;
-    const conversationTitle = detail?.title ?? "";
+    // 域4-1 审批等待(本地订阅,同 colocation 原则):pending 工具卡的计时存活判据——
+    // 挂起仍在 = 等用户期间秒数照走(#59 刻意语义);重启后遗留的死 pending 卡不再走表。
+    const awaitingApproval = useConversationEngineStatus(activeId)?.phase === "awaiting_approval";
+    const conversationTitle = conversationTitleOrEmpty(detail?.title);
     const conversationAssistantId = detail?.assistantId ?? null;
+    const selectedNodeItemCacheRef = React.useRef<
+      WeakMap<MessageNodeDto, SelectedNodeMessage>
+    >(new WeakMap());
     const selectedNodeMessages = React.useMemo<SelectedNodeMessage[]>(() => {
       if (!detail) return [];
-      return detail.messages.map((node) => ({
-        node,
-        message: node.messages[node.selectIndex] ?? node.messages[0],
-      }));
+      const cache = selectedNodeItemCacheRef.current;
+      return detail.messages.map((node) => {
+        const message = node.messages[node.selectIndex] ?? node.messages[0];
+        const cached = cache.get(node);
+        if (cached && cached.message === message) {
+          return cached;
+        }
+        const fresh: SelectedNodeMessage = { node, message };
+        cache.set(node, fresh);
+        return fresh;
+      });
     }, [detail]);
     const canQuickJump =
       Boolean(activeId) && !detailLoading && !detailError && selectedNodeMessages.length > 1;
@@ -804,7 +926,7 @@ const ConversationTimeline = React.memo(
     ) {
       knownIdsRef.current = {
         activeId,
-        ids: new Set(selectedNodeMessages.map((item) => item.message.id)),
+        ids: new Set(selectedNodeMessages.flatMap((item) => [item.message.id, item.node.id])),
       };
     }
     const knownMessageIds = knownIdsRef.current.ids;
@@ -822,15 +944,23 @@ const ConversationTimeline = React.memo(
         const prepended = prevOffsetRef.current.offset - nodesOffset;
         for (const item of selectedNodeMessages.slice(0, prepended)) {
           knownIdsRef.current.ids.add(item.message.id);
+          knownIdsRef.current.ids.add(item.node.id);
         }
       }
       prevOffsetRef.current = { activeId, offset: nodesOffset };
     }
 
     const virtuosoRef = React.useRef<VirtuosoHandle>(null);
-    // "回到底部"按钮的滚动距离判定用(复现实测:平滑滚动跨越大段未测量的巨型条目时
+    // "回到底部"按钮的滚动距离判定与平滑追底挂载用(复现实测:平滑滚动跨越大段未测量的巨型条目时
     // 会因尺寸修正中途卡死,永远到不了底;远距离改瞬时跳转,近距离保留平滑动画)
     const scrollerElRef = React.useRef<HTMLElement | Window | null>(null);
+    const [scrollerEl, setScrollerEl] = React.useState<HTMLElement | null>(null);
+    const [runwayEl, setRunwayEl] = React.useState<HTMLDivElement | null>(null);
+    const virtuosoContext = React.useMemo<TimelineVirtuosoContext>(() => ({ runwayRef: setRunwayEl }), []);
+    const handleScrollerRef = React.useCallback((el: HTMLElement | Window | null) => {
+      scrollerElRef.current = el;
+      setScrollerEl(el instanceof HTMLElement ? el : null);
+    }, []);
     // I-2:滚到已加载顶部时向上翻页(去重/到头判断在 loadOlderConversationNodes 内)
     const handleStartReached = React.useCallback(() => {
       if (activeId) void loadOlderConversationNodes(activeId);
@@ -843,28 +973,87 @@ const ConversationTimeline = React.memo(
     // 仍贴底时补一次显式贴底,强制 Virtuoso 重算并钳位;rAF 等布局提交后执行。
     // 高度增长(流式输出/向上翻页 prepend)不触发,不干扰正常滚动。
     const isAtBottomRef = React.useRef(true);
+    const isLastItemInViewRef = React.useRef(true);
+    const streamAttentionLeaseRef = React.useRef<{ id: string; release: () => void } | null>(null);
+    const activeStateRef = React.useRef({ active, activeId });
+    activeStateRef.current = { active, activeId };
+
+    // 命令式流式注意力同步（零 setState，遵守 #185 rangeChanged 无重渲染铁律）：
+    // 只要用户正在观看当前激活会话，且贴底或末条生成中消息（如展开的长思维链卡片）仍在视口内，
+    // 始终保持逐帧增量实时喂水，杜绝展开阅读长思维链时误掉入 250ms 后台攒批造成平滑水库断流。
+    const syncStreamAttention = React.useCallback(() => {
+      const { active: isPaneActive, activeId: currentId } = activeStateRef.current;
+      const shouldRetain =
+        isPaneActive &&
+        Boolean(currentId) &&
+        (isAtBottomRef.current || isLastItemInViewRef.current);
+      const existing = streamAttentionLeaseRef.current;
+      if (!shouldRetain) {
+        if (existing) {
+          streamAttentionLeaseRef.current = null;
+          existing.release();
+        }
+        return;
+      }
+      if (existing && existing.id === currentId) return;
+      if (existing) {
+        streamAttentionLeaseRef.current = null;
+        existing.release();
+      }
+      streamAttentionLeaseRef.current = {
+        id: currentId!,
+        release: retainConversationStreamAttention(currentId!),
+      };
+    }, []);
+
     const totalListHeightRef = React.useRef(0);
     React.useEffect(() => {
       // 切换会话时 Virtuoso 按 key 重挂,旧会话的总高度不应参与比较
       totalListHeightRef.current = 0;
+      isLastItemInViewRef.current = true;
     }, [activeId]);
-    const handleAtBottomStateChange = React.useCallback((atBottom: boolean) => {
-      isAtBottomRef.current = atBottom;
-      setIsAtBottom(atBottom);
-    }, []);
-    // 流式注意力上报:贴底观看当前会话 -> 增量逐帧落地;滚离底部/切会话/卸载 -> 攒批
-    // 250ms(根治"流式表格/大块时滚动看别处掉到十几帧",见 conversation-stream.ts)。
+    const handleAtBottomStateChange = React.useCallback(
+      (atBottom: boolean) => {
+        isAtBottomRef.current = atBottom;
+        if (atBottom) isLastItemInViewRef.current = true;
+        syncStreamAttention();
+        setIsAtBottom(atBottom);
+      },
+      [syncStreamAttention],
+    );
+    // 用户往上翻着看时到达的新消息,等他滚回来时已经是旧消息了,不该在视口边缘浮上来:
+    // 不在底部时出现的新 id 直接记为已知。保活的隐藏实例同理:离开期间产生、回来时随快照
+    // 补进来的消息(subscribing = 快照还没落地)也不是「刚刚出现」的。只在条数变化时扫一遍已加载窗口。
+    const lastSeenCountRef = React.useRef(selectedNodeMessages.length);
+    if (selectedNodeMessages.length !== lastSeenCountRef.current) {
+      lastSeenCountRef.current = selectedNodeMessages.length;
+      if ((!isAtBottomRef.current || !active || entry?.subscribing) && knownIdsRef.current) {
+        for (const item of selectedNodeMessages) {
+          knownIdsRef.current.ids.add(item.message.id);
+          knownIdsRef.current.ids.add(item.node.id);
+        }
+      }
+    }
     React.useEffect(() => {
-      if (!activeId || !isAtBottom) return;
-      setConversationStreamAttention(activeId);
-      return () => setConversationStreamAttention(null);
-    }, [activeId, isAtBottom]);
+      syncStreamAttention();
+    }, [active, activeId, isAtBottom, syncStreamAttention]);
+    React.useEffect(
+      () => () => {
+        const existing = streamAttentionLeaseRef.current;
+        if (existing) {
+          streamAttentionLeaseRef.current = null;
+          existing.release();
+        }
+      },
+      [],
+    );
+    const isSmoothFollowingRef = React.useRef(false);
     const handleTotalListHeightChanged = React.useCallback((height: number) => {
       const previous = totalListHeightRef.current;
       totalListHeightRef.current = height;
-      if (previous === 0 || height >= previous || !isAtBottomRef.current) return;
+      if (previous === 0 || height >= previous || !isAtBottomRef.current || isSmoothFollowingRef.current) return;
       requestAnimationFrame(() => {
-        if (!isAtBottomRef.current) return;
+        if (!isAtBottomRef.current || isSmoothFollowingRef.current) return;
         virtuosoRef.current?.scrollToIndex({ index: "LAST", align: "end", behavior: "auto" });
       });
     }, []);
@@ -908,16 +1097,21 @@ const ConversationTimeline = React.memo(
 
     // 会话内分享: 点消息"分享"进入选择模式, 默认选中该消息及之前所有(对齐 APP).
     // 确认后弹出导出格式选择 (Markdown / 图片). 切换会话时清理, 避免残留选中态.
+    // 以 ref 持有最新列表快照，使 handleShare / handleSelectAllToggle 引用在 30Hz 流式增量期间保持绝对稳定，
+    // 杜绝因 onShare 引用每帧变化击穿视口内所有历史消息的 React.memo(ChatMessage)。
     const [shareSelecting, setShareSelecting] = React.useState(false);
     const [shareSelectedIds, setShareSelectedIds] = React.useState<Set<string>>(() => new Set());
     const [shareDialogOpen, setShareDialogOpen] = React.useState(false);
+    const timelineSnapshotRef = React.useRef({ nodesOffset, selectedNodeMessages });
+    timelineSnapshotRef.current = { nodesOffset, selectedNodeMessages };
 
     const handleShare = React.useCallback(
       async (messageId: string) => {
         // I-2:默认选中"该消息及之前所有"需要完整历史;窗口化时先拉全量。拿不到完整
         // 历史(网络失败)则放弃进入选择模式——绝不拿截断的数据当作全部内容分享。
-        let source = selectedNodeMessages;
-        if (activeId && nodesOffset > 0) {
+        const snapshot = timelineSnapshotRef.current;
+        let source = snapshot.selectedNodeMessages;
+        if (activeId && snapshot.nodesOffset > 0) {
           const full = await ensureFullConversationDetail(activeId);
           if (!full) return;
           source = full.messages.map((node) => ({
@@ -929,12 +1123,12 @@ const ConversationTimeline = React.memo(
         if (idx < 0) return;
         const ids = new Set<string>();
         for (let i = 0; i <= idx; i++) {
-          ids.add(source[i].message.id);
+          ids.add(source[i]!.message.id);
         }
         setShareSelectedIds(ids);
         setShareSelecting(true);
       },
-      [activeId, nodesOffset, selectedNodeMessages],
+      [activeId],
     );
 
     const handleToggleSelect = React.useCallback((messageId: string) => {
@@ -955,11 +1149,12 @@ const ConversationTimeline = React.memo(
     }, []);
 
     const handleSelectAllToggle = React.useCallback(() => {
+      const currentMessages = timelineSnapshotRef.current.selectedNodeMessages;
       setShareSelectedIds((prev) => {
-        if (prev.size >= selectedNodeMessages.length) return new Set();
-        return new Set(selectedNodeMessages.map((item) => item.message.id));
+        if (prev.size >= currentMessages.length) return new Set();
+        return new Set(currentMessages.map((item) => item.message.id));
       });
-    }, [selectedNodeMessages]);
+    }, []);
 
     const handleConfirmShare = React.useCallback(() => {
       if (shareSelectedIds.size === 0) {
@@ -978,7 +1173,60 @@ const ConversationTimeline = React.memo(
 
     // 搜索命中跳转时 URL 带 ?msg=<messageId>,用它定位到命中那条消息(对齐安卓)。
     const [searchParams] = useSearchParams();
-    const focusMessageId = searchParams.get("msg");
+    // ?msg= 指向当前显示的会话;隐藏着的保活实例不认它(否则会去它自己的消息里找、找不到还拉全量)。
+    const focusMessageId = active ? searchParams.get("msg") : null;
+
+    // Layer 4: 帧同步无过冲阻尼追底 + 150ms 防抢夺图钉 + 划选冻结锁
+    const autoScrollEnabled = !focusMessageId && settings?.displaySetting.enableAutoScroll !== false;
+    const {
+      isSmoothFollowing,
+      suppressVirtuosoFollow,
+      handleVirtuosoAtBottomStateChange,
+      repinBottom,
+    } = useSmoothVirtuosoFollow({
+      scrollerEl,
+      runwayEl,
+      active,
+      isGenerating,
+      enabled: autoScrollEnabled,
+      isAtBottomRef,
+      onPinChange: handleAtBottomStateChange,
+    });
+    isSmoothFollowingRef.current = isSmoothFollowing;
+
+    // 用户发出新消息时（即使与助手占位消息同批抵达）自动清冷却并重钉底部；距底超 2 屏时直达末轮
+    const lastUserMessageIdRef = React.useRef<string | null>(null);
+    const lastUserSeedConvRef = React.useRef<string | null>(null);
+    React.useEffect(() => {
+      let latestUserId: string | null = null;
+      for (let i = selectedNodeMessages.length - 1; i >= 0; i -= 1) {
+        const msg = selectedNodeMessages[i]!.message;
+        if (msg.role === "USER") {
+          latestUserId = msg.id;
+          break;
+        }
+      }
+      if (lastUserSeedConvRef.current !== activeId) {
+        lastUserSeedConvRef.current = activeId;
+        lastUserMessageIdRef.current = latestUserId;
+        return;
+      }
+      if (latestUserId && latestUserId !== lastUserMessageIdRef.current && autoScrollEnabled) {
+        repinBottom();
+        const el = scrollerElRef.current;
+        if (
+          el instanceof HTMLElement &&
+          el.scrollHeight - el.scrollTop - el.clientHeight > el.clientHeight * 2
+        ) {
+          virtuosoRef.current?.scrollToIndex({
+            index: selectedNodeMessages.length - 1,
+            behavior: "auto",
+            align: "end",
+          });
+        }
+      }
+      lastUserMessageIdRef.current = latestUserId;
+    }, [activeId, selectedNodeMessages, autoScrollEnabled, repinBottom]);
 
     // 加载指示延迟出现:本地请求通常几十 ms 内返回,"加载中"只闪一帧反而像故障。
     // 250ms 内完成则全程只见空白→内容;真慢(远端大会话)才浮现文案。
@@ -1070,40 +1318,82 @@ const ConversationTimeline = React.memo(
       (scrollSeedRef.current.wasEmpty && selectedNodeMessages.length > 0)
     ) {
       scrollSeedRef.current = { activeId, wasEmpty: selectedNodeMessages.length === 0 };
+      isAtBottomRef.current = !focusMessageId;
       setIsAtBottom(!focusMessageId);
-      setIsAtTop(false);
+      setIsAtTop(selectedNodeMessages.length <= 2);
     }
 
     // 轮次条条目身份保持(D 族支柱③):以消息对象为键的 WeakMap 缓存 ——
     // applyNodeUpdate 保持未变节点的引用稳定,流式期间只有正在打字那条未命中、
     // 重算 preview 并重建条目;其余条目引用原样复用,行级 memo 得以生效,
     // 也免掉了每 chunk 对全量消息重跑 preview 提取。语言切换(t 变)整表作废重建。
+    // 轮次条条目与数组双重身份保持(D 族支柱③):
+    // 1. WeakMap<MessageDto, Item> 让全部历史未变消息 O(1) 原样命中;
+    // 2. Map<messageId, Item> 让正在流式增长的末条消息在首 48 字预览定型后复用同一 Item 引用;
+    // 3. 若映射后整条数组逐项引用未变,直接复用上一轮数组引用 —— 配合稳定 handleQuickJumpItemClick,
+    //    QuickJumpOverlay 与数百个刻度行在流式输出期间实现 0Hz 重渲染。
     const quickJumpCacheRef = React.useRef<{
       t: unknown;
       map: WeakMap<MessageDto, ConversationQuickJumpItem>;
+      byId: Map<string, ConversationQuickJumpItem>;
+      prevItems: ConversationQuickJumpItem[];
     } | null>(null);
     if (quickJumpCacheRef.current === null || quickJumpCacheRef.current.t !== t) {
-      quickJumpCacheRef.current = { t, map: new WeakMap() };
+      quickJumpCacheRef.current = {
+        t,
+        map: new WeakMap(),
+        byId: new Map(),
+        prevItems: [],
+      };
     }
-    const quickJumpCache = quickJumpCacheRef.current.map;
-    const quickJumpItems = React.useMemo(
-      () =>
-        selectedNodeMessages.map(({ message }) => {
-          const hit = quickJumpCache.get(message);
-          if (hit) return hit;
-          const item: ConversationQuickJumpItem = {
-            id: message.id,
-            role: message.role,
-            preview: getQuickJumpPreview(message, t),
-          };
-          quickJumpCache.set(message, item);
-          return item;
-        }),
-      [quickJumpCache, selectedNodeMessages, t],
-    );
+    const quickJumpCacheState = quickJumpCacheRef.current;
+    const quickJumpItems = React.useMemo(() => {
+      const { map, byId, prevItems } = quickJumpCacheState;
+      const nextItems = selectedNodeMessages.map(({ message }) => {
+        const hit = map.get(message);
+        if (hit) return hit;
+        const preview = getQuickJumpPreview(message, t);
+        const prevById = byId.get(message.id);
+        if (prevById && prevById.role === message.role && prevById.preview === preview) {
+          map.set(message, prevById);
+          return prevById;
+        }
+        const item: ConversationQuickJumpItem = {
+          id: message.id,
+          role: message.role,
+          preview,
+        };
+        map.set(message, item);
+        byId.set(message.id, item);
+        return item;
+      });
+      if (byId.size > nextItems.length * 2 + 64) {
+        byId.clear();
+        for (const item of nextItems) byId.set(item.id, item);
+      }
+      if (
+        nextItems.length === prevItems.length &&
+        nextItems.every((item, idx) => item === prevItems[idx])
+      ) {
+        return prevItems;
+      }
+      quickJumpCacheState.prevItems = nextItems;
+      return nextItems;
+    }, [quickJumpCacheState, selectedNodeMessages, t]);
+
+    const handleQuickJumpItemClick = React.useCallback((index: number) => {
+      virtuosoRef.current?.scrollToIndex({
+        index,
+        behavior: scrollBehavior(),
+        align: "start",
+      });
+    }, []);
 
     return (
-      <div className="relative flex-1 min-h-0">
+      // @container/timeline:消息区自身作为容器基准。分栏时窗格窄,右侧轮次跳转轨需要
+      // 在消息列(max-w-3xl)之外留出 gutter 才不压正文——视口断点(lg:)判不出单个窗格
+      // 的真实宽度,正是「轨道贴着消息叠在一起」的根因。
+      <div className="@container/timeline relative flex-1 min-h-0">
         {!activeId && !isHomeRoute ? (
           <ConversationEmptyState
             icon={<MessageSquare className="size-10" />}
@@ -1135,105 +1425,120 @@ const ConversationTimeline = React.memo(
             />
           )
         ) : (
-          <Virtuoso
-            key={`${activeId ?? "home"}:${listRemountEpoch}`}
-            ref={virtuosoRef}
-            scrollerRef={(el) => {
-              scrollerElRef.current = el;
-            }}
-            className="h-full"
-            data={selectedNodeMessages}
-            // I-2:顶部插入的滚动锚定。prepend 时 store 原子地同步减小 offset 与增长
-            // messages,Virtuoso 保持视口稳定;offset=0(绝大多数会话)时行为与旧版一致。
-            firstItemIndex={nodesOffset}
-            startReached={handleStartReached}
-            initialTopMostItemIndex={initialLocation}
-            // 未测量条目的高度估算基准。首帧挂载条数 ≈ 视口高 ÷ 估算值,它直接决定
-            // 打开会话的首帧渲染量:旧值 120 在 900px 视口下首帧挂 ~8 条,而长消息
-            // 会话单条实测 1500px+,等于首帧多画 4-8 倍——"打开卡 0.5-1s"的主因之一。
-            // 取偏大的 600:长消息会话首帧只挂 1-2 条;短消息会话低估的部分由实测后
-            // 同帧渐进补挂(见下方 skipAnimationFrameInResizeObserver),两类会话都
-            // 不吃亏。真实高度测得后照常精确修正。
-            defaultItemHeight={600}
-            // 尺寸测量不等下一帧(官方对新浏览器的推荐配置):Virtuoso 缺省把
-            // ResizeObserver 回调推迟到 rAF,挂载稳定期的"渲染→测量"要迭代多轮,
-            // 每轮至少一帧,纯帧等待就 100-200ms(性能探针实测)。关掉后同帧完成。
-            // 前提:rangeChanged 绝不重渲染本组件(见 QuickJumpOverlay),否则
-            // "测量→回调→重渲染→再测量"同步嵌套会击穿 React 更新深度上限(#185)。
-            skipAnimationFrameInResizeObserver
-            computeItemKey={(_, item) => item.message.id}
-            // "auto" 瞬时贴底(D 族支柱④):流式每 chunk 都触发 followOutput,"smooth"
-            // 会让上一帧尚未完成的平滑滚动被反复打断重启,视觉上持续抖动;瞬时贴底
-            // 无动画可打断。点击"回到底部"按钮的平滑滚动不受影响(走 scrollToIndex)。
-            // 专题9:enableAutoScroll 关闭时不跟底(对齐安卓 ChatList 的同名开关);
-            // 进入会话的一次性滚底与"回到底部"按钮不受影响,只停生成期间的强制跟随。
-            followOutput={(atBottom) =>
-              focusMessageId || settings?.displaySetting.enableAutoScroll === false
-                ? false
-                : atBottom
-                  ? "auto"
-                  : false
-            }
-            atBottomStateChange={handleAtBottomStateChange}
-            atTopStateChange={setIsAtTop}
-            totalListHeightChanged={handleTotalListHeightChanged}
-            rangeChanged={({ startIndex, endIndex }) => {
-              // I-2:firstItemIndex 使回调下标携带全局偏移;轮次条用已加载数组的本地坐标。
-              // 只走命令式通道更新快速跳转条,绝不 setState 重渲染本组件(根治 #185
-              // 白屏正反馈,见 QuickJumpOverlay 注释)。
-              quickJumpRangeRef.current?.setRange(startIndex - nodesOffset, endIndex - nodesOffset);
-            }}
-            increaseViewportBy={overscanExpanded ? 800 : 0}
-            components={VIRTUOSO_COMPONENTS}
-            itemContent={(index, { node, message }) => {
-              const model = message.modelId
-                ? (modelById.get(message.modelId) ?? fallbackModel)
-                : fallbackModel;
-              // I-2:index 携带 firstItemIndex 全局偏移,换算回已加载数组的本地下标
-              const localIndex = index - nodesOffset;
-              const isLastLoaded = localIndex === selectedNodeMessages.length - 1;
-              // 压缩发生点分割线:压缩完成时服务端在"当时的最新消息"上落
-              // compaction_boundary 注解,线画在该消息下方(两模式统一)。
-              const dividerBelow = isCompactionBoundaryMessage(message);
-              return (
-                <div
-                  id={getConversationMessageAnchorId(message.id)}
-                  className={cn(
-                    "mx-auto w-full max-w-3xl px-4 py-2 scroll-mt-24",
-                    contentClassName,
-                    !knownMessageIds.has(message.id) && "rikkahub-animate-fade-in-up",
-                  )}
-                >
-                  <ChatMessage
-                    node={node}
-                    message={message}
-                    loading={isGenerating && isLastLoaded}
-                    isLastMessage={isLastLoaded}
-                    assistant={assistant}
-                    model={model}
-                    onEdit={onEdit}
-                    onDelete={onDelete}
-                    onFork={onFork}
-                    onRegenerate={onRegenerate}
-                    onSelectBranch={onSelectBranch}
-                    onTranslate={onTranslate}
-                    onToolApproval={onToolApproval}
-                    selecting={shareSelecting}
-                    selected={shareSelectedIds.has(message.id)}
-                    onToggleSelect={handleToggleSelect}
-                    onShare={handleShare}
-                  />
-                  {dividerBelow ? <CompactionDivider /> : null}
-                </div>
-              );
-            }}
-          />
+          <div
+            className="rk-scroll-fade-mask h-full w-full"
+            data-fade-top={!isAtTop ? "true" : "false"}
+            data-fade-bottom={!isAtBottom && !isSmoothFollowing ? "true" : "false"}
+          >
+            <Virtuoso
+              key={`${activeId ?? "home"}:${listRemountEpoch}`}
+              ref={virtuosoRef}
+              scrollerRef={handleScrollerRef}
+              className="h-full"
+              data={selectedNodeMessages}
+              // I-2:顶部插入的滚动锚定。prepend 时 store 原子地同步减小 offset 与增长
+              // messages,Virtuoso 保持视口稳定;offset=0(绝大多数会话)时行为与旧版一致。
+              firstItemIndex={nodesOffset}
+              startReached={handleStartReached}
+              initialTopMostItemIndex={initialLocation}
+              // 未测量条目的高度估算基准。首帧挂载条数 ≈ 视口高 ÷ 估算值,它直接决定
+              // 打开会话的首帧渲染量:旧值 120 在 900px 视口下首帧挂 ~8 条,而长消息
+              // 会话单条实测 1500px+,等于首帧多画 4-8 倍——"打开卡 0.5-1s"的主因之一。
+              // 取偏大的 600:长消息会话首帧只挂 1-2 条;短消息会话低估的部分由实测后
+              // 同帧渐进补挂(见下方 skipAnimationFrameInResizeObserver),两类会话都
+              // 不吃亏。真实高度测得后照常精确修正。
+              defaultItemHeight={600}
+              // 尺寸测量不等下一帧(官方对新浏览器的推荐配置):Virtuoso 缺省把
+              // ResizeObserver 回调推迟到 rAF,挂载稳定期的"渲染→测量"要迭代多轮,
+              // 每轮至少一帧,纯帧等待就 100-200ms(性能探针实测)。关掉后同帧完成。
+              // 前提:rangeChanged 绝不重渲染本组件(见 QuickJumpOverlay),否则
+              // "测量→回调→重渲染→再测量"同步嵌套会击穿 React 更新深度上限(#185)。
+              skipAnimationFrameInResizeObserver
+              computeItemKey={(_, item) => item.message.id}
+              // Virtuoso 只看 followOutput 的值是否为 false 来决定「末项长高时立刻贴底」：哪怕传入的函数
+              // 返回 false，只要它是函数，每次折行都会被拉到底、把提词器的平滑滞后打回原形。
+              // 因此由本引擎接管时（流式/收尾/用户离底）必须传字面量 false。
+              followOutput={
+                suppressVirtuosoFollow || focusMessageId || settings?.displaySetting.enableAutoScroll === false
+                  ? false
+                  : followOutputWhenAtBottom
+              }
+              atBottomStateChange={handleVirtuosoAtBottomStateChange}
+              atTopStateChange={setIsAtTop}
+              totalListHeightChanged={handleTotalListHeightChanged}
+              rangeChanged={({ startIndex, endIndex }) => {
+                // I-2:firstItemIndex 使回调下标携带全局偏移;轮次条用已加载数组的本地坐标。
+                // 只走命令式通道更新快速跳转条与流式视口注意力,绝不 setState 重渲染本组件(根治 #185
+                // 白屏正反馈,见 QuickJumpOverlay 注释)。
+                const localStart = startIndex - nodesOffset;
+                const localEnd = endIndex - nodesOffset;
+                quickJumpRangeRef.current?.setRange(localStart, localEnd);
+                const lastLoadedIdx = selectedNodeMessages.length - 1;
+                const nextLastInView = lastLoadedIdx < 0 || localEnd >= lastLoadedIdx;
+                if (nextLastInView !== isLastItemInViewRef.current) {
+                  isLastItemInViewRef.current = nextLastInView;
+                  syncStreamAttention();
+                }
+              }}
+              increaseViewportBy={overscanExpanded ? 800 : 0}
+              components={VIRTUOSO_COMPONENTS}
+              context={virtuosoContext}
+              itemContent={(index, { node, message }) => {
+                const model = message.modelId
+                  ? (modelById.get(message.modelId) ?? fallbackModel)
+                  : fallbackModel;
+                // I-2:index 携带 firstItemIndex 全局偏移,换算回已加载数组的本地下标
+                const localIndex = index - nodesOffset;
+                const isLastLoaded = localIndex === selectedNodeMessages.length - 1;
+                // 压缩发生点分割线:压缩完成时服务端在"当时的最新消息"上落
+                // compaction_boundary 注解,线画在该消息下方(两模式统一)。
+                const dividerBelow = isCompactionBoundaryMessage(message);
+                return (
+                  <MessageRow
+                    id={getConversationMessageAnchorId(message.id)}
+                    messageId={message.id}
+                    nodeId={node.id}
+                    role={message.role}
+                    knownIds={knownMessageIds}
+                    className={cn("mx-auto w-full max-w-3xl px-4 py-2 scroll-mt-24", contentClassName)}
+                  >
+                    <ChatMessage
+                      conversationId={activeId ?? undefined}
+                      node={node}
+                      message={message}
+                      loading={isGenerating && isLastLoaded}
+                      awaitingApproval={awaitingApproval}
+                      isLastMessage={isLastLoaded}
+                      assistant={assistant}
+                      model={model}
+                      onEdit={onEdit}
+                      onDelete={onDelete}
+                      onFork={onFork}
+                      onRegenerate={onRegenerate}
+                      onSelectBranch={onSelectBranch}
+                      onTranslate={onTranslate}
+                      onToolApproval={onToolApproval}
+                      selecting={shareSelecting}
+                      selected={shareSelectedIds.has(message.id)}
+                      onToggleSelect={handleToggleSelect}
+                      onShare={handleShare}
+                    />
+                    {dividerBelow ? <CompactionDivider /> : null}
+                  </MessageRow>
+                );
+              }}
+            />
+          </div>
         )}
 
         {!detailLoading && !detailError && activeId && selectedNodeMessages.length > 0 ? (
           <>
-            {shareSelecting ? (
-              <div className="absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1 rounded-full border bg-background/95 p-1 shadow-lg">
+            <PresenceSurface
+              show={shareSelecting}
+              preset="floating-pill"
+              className="absolute bottom-4 left-1/2 z-20 -translate-x-1/2"
+            >
+              <div className="flex items-center gap-1 rounded-full border bg-background/95 p-1 shadow-lg backdrop-blur">
                 <Button
                   variant="ghost"
                   size="icon"
@@ -1263,31 +1568,36 @@ const ConversationTimeline = React.memo(
                   <Check className="size-4" />
                 </Button>
               </div>
-            ) : null}
-            {showJumpToBottom ? (
-              <Button
-                aria-label={t("conversations.scroll_to_bottom", "滚动到底部")}
-                className="absolute bottom-4 left-1/2 z-10 -translate-x-1/2 rounded-full shadow-md transition-all duration-200 hover:-translate-y-0.5 hover:shadow-lg dark:bg-background dark:hover:bg-muted"
-                onClick={() => {
-                  // 距离超过 3 屏改瞬时:平滑滚动跨大段未测量条目会中途卡死(实测),
-                  // 且长距离平滑动画本身也无导向价值
-                  const el = scrollerElRef.current;
-                  const far =
-                    el instanceof HTMLElement &&
-                    el.scrollHeight - el.scrollTop - el.clientHeight > el.clientHeight * 3;
-                  virtuosoRef.current?.scrollToIndex({
-                    index: selectedNodeMessages.length - 1,
-                    behavior: far ? "auto" : "smooth",
-                    align: "end",
-                  });
-                }}
-                size="icon"
-                type="button"
-                variant="outline"
-              >
-                <ArrowDown className="size-4" />
-              </Button>
-            ) : null}
+            </PresenceSurface>
+            <Button
+              aria-label={t("conversations.scroll_to_bottom", "滚动到底部")}
+              aria-hidden={!(showJumpToBottom && !shareSelecting)}
+              tabIndex={showJumpToBottom && !shareSelecting ? 0 : -1}
+              className={cn(
+                "absolute bottom-4 left-1/2 z-10 -translate-x-1/2 rounded-full shadow-md transition-[opacity,translate,scale,background-color,box-shadow] ease-(--ds-ease-soft) hover:shadow-lg dark:bg-background dark:hover:bg-muted",
+                showJumpToBottom && !shareSelecting
+                  ? "translate-y-0 scale-100 opacity-100 duration-(--ds-duration-fast)"
+                  : "pointer-events-none translate-y-2 scale-90 opacity-0 duration-(--ds-duration-micro)",
+              )}
+              onClick={() => {
+                // 显式回底立刻清冷却并重钉底部；距离超过 3 屏改瞬时防 Virtuoso 未测量条目卡死
+                repinBottom();
+                const el = scrollerElRef.current;
+                const far =
+                  el instanceof HTMLElement &&
+                  el.scrollHeight - el.scrollTop - el.clientHeight > el.clientHeight * 3;
+                virtuosoRef.current?.scrollToIndex({
+                  index: selectedNodeMessages.length - 1,
+                  behavior: far ? "auto" : scrollBehavior(),
+                  align: "end",
+                });
+              }}
+              size="icon"
+              type="button"
+              variant="outline"
+            >
+              <ArrowDown className="size-4" />
+            </Button>
             {canQuickJump ? (
               <QuickJumpOverlay
                 ref={quickJumpRangeRef}
@@ -1297,9 +1607,7 @@ const ConversationTimeline = React.memo(
                 isAtBottom={isAtBottom}
                 isAtTop={isAtTop}
                 items={quickJumpItems}
-                onItemClick={(index) =>
-                  virtuosoRef.current?.scrollToIndex({ index, behavior: "smooth", align: "start" })
-                }
+                onItemClick={handleQuickJumpItemClick}
               />
             ) : null}
           </>
@@ -1316,6 +1624,165 @@ const ConversationTimeline = React.memo(
     );
   },
 );
+
+/** 每个窗格除正在看的会话外,再保留几份最近看过的会话视图(切回来时内容、滚动位置都还在)。 */
+const RETAINED_TIMELINES = 3;
+
+type TimelineProps = React.ComponentProps<typeof ConversationTimeline>;
+
+/**
+ * 会话视图保活:最近看过的几个会话各自留一份 ConversationTimeline,不在看的隐藏起来(仍占位排版、
+ * 不可见、不可交互),切回来时不必重新挂载、重排虚拟列表,内容当帧就在,滚动位置也还是离开时的样子。
+ * 消息列表是虚拟化的,每份只有视口附近的几条在 DOM 里,保活成本是常数级。隐藏实例不订阅流
+ * (订阅只跟着当前会话走),回来时快照校正。
+ *
+ * 用 content-visibility:hidden 而不是 display:none 隐藏:前者跳过隐藏内容的排版与绘制(不拖慢正在看的
+ * 会话滚动),但保留布局状态与滚动位置;display:none 会让虚拟列表量到 0 高,回来时要重新测量、位置会跳。槽位按下标固定,换人只替换最久没看的那个槽位,其余实例的 DOM 位置不动(移动滚动容器的
+ * DOM 节点会丢滚动位置)。
+ */
+function RetainedTimelines({
+  activeId,
+  hidden,
+  ...props
+}: Omit<TimelineProps, "activeId" | "active"> & { activeId: string | null; hidden?: boolean }) {
+  const slotsRef = React.useRef<(string | null)[]>(Array.from({ length: RETAINED_TIMELINES }, () => null));
+  const recentRef = React.useRef<string[]>([]);
+  // 会话被删除(store 显式淘汰其条目)后,它的保活实例跟着腾出槽位。
+  const evicted = useConversationStore((state) =>
+    slotsRef.current.filter((id) => id && id !== activeId && !state.entries[id]).join(","),
+  );
+  if (evicted) {
+    for (const id of evicted.split(",")) {
+      const index = slotsRef.current.indexOf(id);
+      if (index >= 0) slotsRef.current[index] = null;
+    }
+  }
+  // render 期登记(幂等:重复执行结果相同),当帧就把当前会话放进槽位。
+  if (activeId && !hidden) {
+    const slots = slotsRef.current;
+    if (!slots.includes(activeId)) {
+      const empty = slots.indexOf(null);
+      const victim = empty >= 0 ? empty : slots.indexOf(recentRef.current[recentRef.current.length - 1] ?? null);
+      slots[victim >= 0 ? victim : 0] = activeId;
+    }
+    recentRef.current = [activeId, ...recentRef.current.filter((id) => id !== activeId && slots.includes(id))];
+  }
+  const shownId = hidden ? null : activeId;
+  // 目标会话是否已具备可绘制内容(detail 或 error):未就绪前不在空壳上空转入场动画,
+  // 同时让上一会话短暂柔和退让并交叉淡出,彻底消除切会话时的空屏闪白与突兀跳入。
+  const targetReady = useConversationStore((state) => {
+    if (!shownId) return true;
+    const entry = state.entries[shownId];
+    return Boolean(entry && (entry.detail !== null || entry.error !== null));
+  });
+
+  const [, bumpTransition] = React.useReducer((n: number) => n + 1, 0);
+  const transitionRef = React.useRef<{
+    activeShownId: string | null;
+    outgoingId: string | null;
+    holdExpired: boolean;
+  }>({
+    activeShownId: shownId,
+    outgoingId: null,
+    holdExpired: false,
+  });
+
+  if (transitionRef.current.activeShownId !== shownId) {
+    const prev = transitionRef.current.activeShownId;
+    const prevHadContent =
+      prev !== null && Boolean(useConversationStore.getState().entries[prev]?.detail);
+    const allowCrossfade = !hidden && shownId !== null && !prefersReducedMotion();
+    const canCrossfade =
+      allowCrossfade && prev !== null && prevHadContent && slotsRef.current.includes(prev);
+    const fallbackOutgoing =
+      allowCrossfade &&
+      transitionRef.current.outgoingId &&
+      transitionRef.current.outgoingId !== shownId &&
+      slotsRef.current.includes(transitionRef.current.outgoingId)
+        ? transitionRef.current.outgoingId
+        : null;
+    transitionRef.current = {
+      activeShownId: shownId,
+      outgoingId: canCrossfade ? prev : fallbackOutgoing,
+      holdExpired: false,
+    };
+  }
+  if (
+    hidden ||
+    (transitionRef.current.outgoingId &&
+      !slotsRef.current.includes(transitionRef.current.outgoingId))
+  ) {
+    transitionRef.current.outgoingId = null;
+    transitionRef.current.holdExpired = false;
+  }
+
+  const outgoingId = transitionRef.current.outgoingId;
+  const shouldFadeOutOutgoing = targetReady || transitionRef.current.holdExpired;
+  const holdIncoming = Boolean(outgoingId && !transitionRef.current.holdExpired);
+
+  React.useEffect(() => {
+    if (!outgoingId) return;
+    if (shouldFadeOutOutgoing) {
+      const timer = window.setTimeout(() => {
+        if (transitionRef.current.outgoingId === outgoingId) {
+          transitionRef.current.outgoingId = null;
+          transitionRef.current.holdExpired = false;
+          bumpTransition();
+        }
+      }, MOTION_DURATION_MS.fast + 20);
+      return () => window.clearTimeout(timer);
+    }
+    const holdTimer = window.setTimeout(() => {
+      if (transitionRef.current.outgoingId === outgoingId && !transitionRef.current.holdExpired) {
+        transitionRef.current.holdExpired = true;
+        bumpTransition();
+      }
+    }, 150);
+    return () => window.clearTimeout(holdTimer);
+  }, [outgoingId, shouldFadeOutOutgoing]);
+
+  return (
+    <>
+      {slotsRef.current.map((id, index) => {
+        if (!id) return <React.Fragment key={`slot-${index}`} />;
+        const shown = id === shownId;
+        const outgoing = !shown && id === outgoingId;
+        return (
+          <div
+            key={id}
+            className={cn(
+              "absolute inset-0 flex transition-opacity",
+              shown
+                ? targetReady
+                  ? "rk-content-enter rk-content-enter--conversation z-[1] opacity-100"
+                  : holdIncoming
+                    ? "z-[1] opacity-0"
+                    : "z-[1] opacity-100"
+                : outgoing
+                  ? cn(
+                      "pointer-events-none z-0 translate-z-0 ease-(--ds-ease-exit)",
+                      shouldFadeOutOutgoing
+                        ? "opacity-0 duration-(--ds-duration-fast)"
+                        : "opacity-35 duration-(--ds-duration-micro)",
+                    )
+                  : "invisible opacity-0 [content-visibility:hidden]",
+            )}
+            data-timeline-shown={shown ? "" : undefined}
+            aria-hidden={shown ? undefined : true}
+            inert={!shown || undefined}
+          >
+            <ConversationTimeline {...props} activeId={id} active={shown} isHomeRoute={shown && props.isHomeRoute} />
+          </div>
+        );
+      })}
+      {!hidden && !activeId ? (
+        <div key="none" className="rk-content-enter rk-content-enter--conversation absolute inset-0 flex" data-timeline-shown="">
+          <ConversationTimeline {...props} activeId={null} />
+        </div>
+      ) : null}
+    </>
+  );
+}
 
 export function meta() {
   return [
@@ -1389,14 +1856,21 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
   onFocusPane,
 }: ConversationPaneViewProps) {
   const { t } = useTranslation("page");
+  const activeWallpaperMode = useActiveWallpaperMode();
   const activeId = conversationId;
   // 非聚焦列永远有会话(多窗格不变量:空窗格即收起),"新对话"态只属于聚焦列。
   const paneIsHome = focused && isHomeRoute;
 
-  const [editingSession, setEditingSession] = React.useState<EditingSession | null>(null);
+  // 编辑绑定按会话键控全局存活(editing-store,与 drafts 同款):切走再切回续编辑,
+  // 发送不再静默腐化成"发新消息"。窗格本地仅留 UI 瞬态。
+  const editingSession = useConversationEditingSession(activeId);
+  const beginEdit = useEditingStore((state) => state.beginEdit);
+  const endEdit = useEditingStore((state) => state.endEdit);
   const [compressDialogOpen, setCompressDialogOpen] = React.useState(false);
   const [compressTargetTokens, setCompressTargetTokens] = React.useState(2000);
   const [compressKeepRecent, setCompressKeepRecent] = React.useState(32);
+  // 目标 Token / 保留条数系统有合理默认(与 /compact 指令同值),收进「高级选项」,不每次摆给用户。
+  const [compressAdvancedOpen, setCompressAdvancedOpen] = React.useState(false);
   const [compressAdditionalPrompt, setCompressAdditionalPrompt] = React.useState("");
   // 压缩状态全局化(compress-store):压缩是长任务,状态不随本组件卸载而丢——切页回来
   // busy 互斥/spinner/取消句柄照常;取消语义(R7-4)不变,后端落库前查 request.signal。
@@ -1404,9 +1878,24 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
   const [translationDialogMessageId, setTranslationDialogMessageId] = React.useState<string | null>(
     null,
   );
-  const [translationLanguage, setTranslationLanguage] = React.useState(() =>
-    i18n.language?.startsWith("zh") ? "zh-CN" : navigator.language || "en-US",
-  );
+  // 记住上次选的目标语言:多数人总是译成同一种,下次打开直接回车即可。
+  const [translationLanguage, setTranslationLanguageState] = React.useState(() => {
+    try {
+      const saved = localStorage.getItem(TRANSLATION_LANGUAGE_KEY);
+      if (saved && TRANSLATION_LANGUAGES.some((item) => item.value === saved)) return saved;
+    } catch {
+      /* 隐私模式/存储被禁:退回按界面语言猜 */
+    }
+    return i18n.language?.startsWith("zh") ? "zh-CN" : navigator.language || "en-US";
+  });
+  const setTranslationLanguage = React.useCallback((value: string) => {
+    setTranslationLanguageState(value);
+    try {
+      localStorage.setItem(TRANSLATION_LANGUAGE_KEY, value);
+    } catch {
+      /* 同上:只是少记一次偏好 */
+    }
+  }, []);
   const [translatingMessage, setTranslatingMessage] = React.useState(false);
   const [systemPromptDialogOpen, setSystemPromptDialogOpen] = React.useState(false);
   const [systemPromptDraft, setSystemPromptDraft] = React.useState("");
@@ -1423,6 +1912,10 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
   );
   const conversationIsGenerating = useConversationStore((state) =>
     activeId ? (state.entries[activeId]?.detail?.isGenerating ?? false) : false,
+  );
+  // 消息发送队列快照(SSE 直通,队空为 null):队列面板据此渲染。
+  const conversationMessageQueue = useConversationStore((state) =>
+    activeId ? (state.entries[activeId]?.detail?.messageQueue ?? null) : null,
   );
   const hasDetail = useConversationStore((state) =>
     activeId ? state.entries[activeId]?.detail != null : false,
@@ -1502,23 +1995,20 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
     Boolean(activeId) && !detailLoading && !detailError && chatSuggestions.length > 0;
   const displaySuggestions = showSuggestions ? chatSuggestions : EMPTY_SUGGESTIONS;
 
-  React.useEffect(() => {
-    setEditingSession(null);
-  }, [activeId]);
-
   /** 交互改路由前先聚焦本列(fork/新建等依赖"路由同步进聚焦列"的语义)。 */
   const focusSelf = React.useCallback(() => {
     useContainerTabsStore.getState().focusPane(container, paneIndex);
   }, [container, paneIndex]);
 
   const handleToolApproval = React.useCallback(
-    async (toolCallId: string, approved: boolean, reason: string, answer?: string) => {
+    async (toolCallId: string, approved: boolean, reason: string, answer?: string, alwaysAllowInSession?: boolean) => {
       if (!activeId) return;
       await api.post<{ status: string }>(`conversations/${activeId}/tool-approval`, {
         toolCallId,
         approved,
         reason,
         ...(answer != null ? { answer } : {}),
+        ...(alwaysAllowInSession ? { alwaysAllowInSession: true } : {}),
       });
     },
     [activeId],
@@ -1559,8 +2049,14 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
     async (messageId: string) => {
       if (!activeId) return;
       await api.delete<{ status: string }>(`conversations/${activeId}/messages/${messageId}`);
+      // 编辑目标被删:绑定成孤儿(提交会 404),连带清草稿——留着只会让下一次发送
+      // 打向已删除的消息。旧本地 state 实现同样隐式靠"切换会话清空"兜底,现在显式化。
+      if (useEditingStore.getState().byConversation[activeId]?.messageId === messageId) {
+        endEdit(activeId);
+        clearCurrentDraft();
+      }
     },
-    [activeId],
+    [activeId, clearCurrentDraft, endEdit],
   );
 
   const handleForkMessage = React.useCallback(
@@ -1611,29 +2107,29 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
       const draft = toEditDraft(message);
       if (!draft) return;
 
-      setEditingSession({
+      beginEdit(activeId, {
         messageId: message.id,
         sourceParts: draft.sourceParts,
         textPartIndex: draft.textPartIndex,
       });
       replaceDraft(draft.text, draft.attachments);
     },
-    [activeId, replaceDraft],
+    [activeId, beginEdit, replaceDraft],
   );
 
   const handleCancelEdit = React.useCallback(() => {
-    setEditingSession(null);
+    if (activeId) endEdit(activeId);
     clearCurrentDraft();
-  }, [clearCurrentDraft]);
+  }, [activeId, clearCurrentDraft, endEdit]);
 
   const handleClickSuggestion = React.useCallback(
     (suggestion: string) => {
-      if (editingSession) {
-        setEditingSession(null);
+      if (editingSession && activeId) {
+        endEdit(activeId);
       }
       if (draftKey) setDraftText(draftKey, suggestion);
     },
-    [draftKey, editingSession, setDraftText],
+    [activeId, draftKey, editingSession, endEdit, setDraftText],
   );
 
   const handleSend = React.useCallback(async () => {
@@ -1665,17 +2161,34 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
 
     const nextParts = buildEditedParts(editingSession, draftParts);
 
+    // 编辑用户消息 = 从它重新生成,服务端会截掉它之后的所有轮次;不是最后一轮时先说清楚。
+    const detailNow = useConversationStore.getState().entries[activeId]?.detail;
+    const editedNodeIndex =
+      detailNow?.messages.findIndex((node) => node.messages.some((m) => m.id === editingSession.messageId)) ?? -1;
+    const editedRole = editedNodeIndex >= 0
+      ? detailNow?.messages[editedNodeIndex]?.messages.find((m) => m.id === editingSession.messageId)?.role
+      : undefined;
+    if (
+      editedRole === "USER" &&
+      detailNow &&
+      editedNodeIndex < detailNow.messages.length - 1 &&
+      !(await confirmDialog({ title: t("message:chat_message.edit_truncate_confirm"), danger: true }))
+    ) {
+      return;
+    }
+
     await api.post<{ status: string }>(
       `conversations/${activeId}/messages/${editingSession.messageId}/edit`,
       { parts: stripEditDraftMetadata(nextParts) },
     );
 
-    setEditingSession(null);
+    endEdit(activeId);
     clearCurrentDraft();
   }, [
     activeId,
     clearCurrentDraft,
     editingSession,
+    endEdit,
     getCurrentSubmitParts,
     handleSubmit,
     refreshList,
@@ -1776,42 +2289,148 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
     });
   }, [compressAdditionalPrompt, compressKeepRecent, compressTargetTokens, performCompress]);
 
-  // ── 斜杠指令:清单(服务端权威)+ 执行分发表(实现池前端部分;方案 §3.4) ──────
-  const availableSlashCommands = useAvailableCommands(activeId);
+  // ── 斜杠指令:清单(服务端权威)+ 执行分发表(实现池前端部分;方案 §3.4 / §5.9) ──────
+  // 新对话页也列全部指令:按本列的工作区与左下角改过的插件选择取;作用对象还不在的(压缩、重命名、引擎指令)执行时报。
+  const draftEnginePluginIds = useChatInputStore((state) =>
+    !activeId && draftKey ? state.extensionDrafts[draftKey]?.enginePluginIds : undefined,
+  );
+  const availableSlashCommands = useAvailableCommands(activeId, {
+    workspaceId: container !== CHAT_CONTAINER ? container : null,
+    ...(draftEnginePluginIds ? { enginePluginIds: draftEnginePluginIds } : {}),
+  });
+  // 「创建分叉」挂在每条回复下;指令分叉的是选中路径上最新的那条回复。
+  const forkLatestReply = React.useCallback(async () => {
+    const detail = activeId ? useConversationStore.getState().entries[activeId]?.detail : null;
+    const latest = (detail?.messages ?? [])
+      .map((node) => node.messages[node.selectIndex] ?? node.messages[0])
+      .filter((message) => message?.role === "ASSISTANT")
+      .at(-1);
+    if (!latest) {
+      toast.info(t("conversations.commands.fork_nothing"));
+      return false;
+    }
+    try {
+      await handleForkMessage(latest.id);
+    } catch {
+      toast.error(i18n.t("message:chat_message.action_failed"));
+      return false;
+    }
+  }, [activeId, handleForkMessage, t]);
   // 域5-1(3F):执行器返回 false=未受理(如压缩占用),chat-input 据此回填原文;正常受理返回 void。
-  const slashExecutors: Record<string, (argument: string) => Promise<boolean | void>> = React.useMemo(
+  const slashExecutors: Record<string, SlashCommandExecutor> = React.useMemo(
     () => ({
       // /compact [额外指示] → 既有压缩链路;进行中再触发提示占用(复用现有互斥)并告知未受理。
       compact: async (argument: string) => {
+        if (!activeId) {
+          toast.info(t("conversations.commands.compact_nothing"));
+          return false;
+        }
         if (compressing) {
           toast.error(t("conversations.compress.busy"));
           return false;
         }
         await performCompress({ additionalPrompt: argument }, "/compact ");
       },
+      // 入口类:与对应按钮同一个处理函数。新建、重命名作用于聚焦列,先把本列设为聚焦。
+      ...createClientCommandExecutors({
+        newConversation: () => {
+          focusSelf();
+          emitHotkeyAction("newConversation");
+        },
+        renameConversation: () => {
+          if (!activeId) {
+            toast.info(t("conversations.commands.needs_conversation", { command: "/name" }));
+            return false;
+          }
+          focusSelf();
+          emitHotkeyAction("renameConversation");
+        },
+        openSettings: () => openSettings(navigate),
+        forkLatestReply,
+      }),
     }),
-    [compressing, performCompress, t],
+    [activeId, compressing, focusSelf, forkLatestReply, navigate, performCompress, t],
   );
-  // 防两表漂移(方案 §3.1):服务端说可用但前端无执行器的指令不展示,并留痕便于排查。
+  // 引擎特色指令(插件指令、引擎自带指令):交给引擎执行,执行中会话按生成中显示,停止键可中止。
+  // 接口要等指令跑完才返回(中间可能弹插件对话框),所以不等它:输入框立刻放手,停止键才按得到。
+  const runEngineCommand = React.useCallback(
+    (command: SlashCommandDto, argument: string) => {
+      if (!command.commandId) return false;
+      // 引擎指令在引擎的会话里跑,第一条消息发出前还没有这个会话。
+      if (!activeId) {
+        toast.info(t("conversations.commands.needs_conversation", { command: `/${command.invocation}` }));
+        return false;
+      }
+      // 生成中输入框本就不认指令;压缩中服务端会拒,先在这里拦下,原文回填不丢参数。
+      if (compressing) {
+        toast.info(t("conversations.commands.busy"));
+        return false;
+      }
+      const label = `/${command.invocation}`;
+      api
+        .post<{ status: string }>(
+          "commands/run",
+          { conversationId: activeId, commandId: command.commandId, args: argument },
+          { timeout: false },
+        )
+        .then((result) => {
+          if (result.status === "aborted") toast.info(t("conversations.commands.aborted", { command: label }));
+        })
+        .catch((error: unknown) => {
+          if (error instanceof ApiError && error.errorCode === "command_busy") toast.info(t("conversations.commands.busy"));
+          else toast.error(t("conversations.commands.failed", { command: label, error: extractErrorMessage(error, "") }));
+        });
+    },
+    [activeId, compressing, t],
+  );
+  // 防两表漂移(方案 §3.1):服务端说可用但前端无执行器的通用指令不展示,并留痕便于排查。
   const slashCommands = React.useMemo(() => {
-    const known = availableSlashCommands.filter((command) => command.name in slashExecutors);
+    const runnable = (command: SlashCommandDto) =>
+      command.executionTarget === "engine" ? Boolean(command.commandId) : command.name in slashExecutors;
+    const known = availableSlashCommands.filter(runnable);
     if (known.length !== availableSlashCommands.length) {
-      const missing = availableSlashCommands.filter((c) => !(c.name in slashExecutors)).map((c) => c.name);
+      const missing = availableSlashCommands.filter((c) => !runnable(c)).map((c) => `${c.source} /${c.invocation}`);
       console.warn("[slash-commands] 服务端清单存在前端未实现的指令,已隐藏:", missing);
     }
     return known;
   }, [availableSlashCommands, slashExecutors]);
   const handleSlashCommand = React.useCallback(
-    async (name: string, argument: string) => {
-      return await slashExecutors[name]?.(argument);
+    async (command: SlashCommandDto, argument: string, composer: SlashCommandComposer) => {
+      if (command.executionTarget === "engine") return await runEngineCommand(command, argument);
+      return await slashExecutors[command.name]?.(argument, composer);
     },
-    [slashExecutors],
+    [runEngineCommand, slashExecutors],
   );
 
   const handleStop = React.useCallback(async () => {
     if (!activeId) return;
     await api.post<{ status: string }>(`conversations/${activeId}/stop`);
   }, [activeId]);
+
+  // 语音模式(台账 §1.3):免提对话循环。入口在输入区,横幅在队列面板之上。
+  // 仅当选中的 ASR 服务支持 server-VAD(realtime)时可用——一次性 HTTP 识别只能做输入框听写。
+  const voiceState = useVoiceModeState();
+  const voiceActive = voiceState.phase !== "off";
+  const selectedAsrProvider = React.useMemo(
+    () => settings?.asrProviders?.find((item) => item.id === settings?.selectedASRProviderId) ?? null,
+    [settings],
+  );
+  const voiceCapable = Boolean(settings?.selectedASRProviderId && selectedAsrProvider);
+  const handleToggleVoiceMode = React.useCallback(() => {
+    if (voiceActive) {
+      voiceMode.stop();
+      return;
+    }
+    if (!activeId) return;
+    if (!settings?.selectedASRProviderId || !selectedAsrProvider) {
+      toast.error(t("input:voice.not_configured"));
+      return;
+    }
+    const sampleRate = Number(
+      selectedAsrProvider.sampleRate || (selectedAsrProvider.type === "openai_realtime" ? 24000 : 16000),
+    );
+    voiceMode.start(activeId, selectedAsrProvider.id, sampleRate);
+  }, [voiceActive, activeId, settings?.selectedASRProviderId, selectedAsrProvider, t]);
 
   const handleSaveConversationSystemPrompt = React.useCallback(async () => {
     if (!activeId || activeAssistantForConversation?.allowConversationSystemPrompt !== true) return;
@@ -1941,10 +2560,52 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
   );
   const overlayTop = dragPayload?.kind === "conversation" && hasTabStrip ? "top-9" : "top-0";
 
+  // 新对话(居中) → 正式对话(沉底):用一次性 GPU FLIP 让输入区从屏幕中央顺滑落到底部,
+  // 交代空间延续性,零布局抖动;减少动态效果下直接跳过。用 ResizeObserver 保持起跳点准确,
+  // 并在再次触发或卸载时取消在飞 WAAPI 动画确保随时可打断。
+  const composerDockRef = React.useRef<HTMLDivElement>(null);
+  const composerDockRectRef = React.useRef<{ top: number; wasNewChat: boolean } | null>(null);
+  const composerDockAnimRef = React.useRef<Animation | null>(null);
+  React.useEffect(() => {
+    const node = composerDockRef.current;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const syncTop = () => {
+      if (composerDockAnimRef.current?.playState === "running") return;
+      const cur = composerDockRectRef.current;
+      if (cur && cur.wasNewChat === isNewChat) {
+        cur.top = node.getBoundingClientRect().top;
+      }
+    };
+    const ro = new ResizeObserver(syncTop);
+    ro.observe(node);
+    if (node.parentElement) ro.observe(node.parentElement);
+    return () => ro.disconnect();
+  }, [isNewChat]);
+  React.useLayoutEffect(() => {
+    const node = composerDockRef.current;
+    if (!node) return;
+    composerDockAnimRef.current?.cancel();
+    composerDockAnimRef.current = null;
+    const rect = node.getBoundingClientRect();
+    const prev = composerDockRectRef.current;
+    composerDockRectRef.current = { top: rect.top, wasNewChat: isNewChat };
+    if (!prev || prev.wasNewChat === isNewChat || prefersReducedMotion()) return;
+    const deltaY = prev.top - rect.top;
+    if (Math.abs(deltaY) < 12 || typeof node.animate !== "function") return;
+    composerDockAnimRef.current = node.animate(
+      [{ transform: `translate3d(0, ${deltaY}px, 0)` }, { transform: "translate3d(0, 0, 0)" }],
+      { duration: MOTION_DURATION_MS.base, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+    );
+    return () => {
+      composerDockAnimRef.current?.cancel();
+      composerDockAnimRef.current = null;
+    };
+  }, [isNewChat]);
+
   return (
     <PaneContainerProvider container={container}>
     <div
-      className="relative flex h-full min-h-0 flex-1 flex-col"
+      className="relative flex h-full min-h-0 flex-1 flex-col overflow-clip"
       // 点击非焦点列任意处 → 聚焦并把路由切到它的激活会话。会话标签自己会导航到它指定
       // 的会话(data-tab-nav),不能让这里先抢一次焦点切换,否则先跳本列旧会话、
       // 再跳目标会话,中间闪一帧。
@@ -1957,6 +2618,13 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
             }
       }
     >
+      {activeWallpaperMode === "pane" ? (
+        <WallpaperPaneStageUnderlay
+          isHero={isNewChat}
+          clearStage={settings?.displaySetting.showAssistantBubble === true}
+        />
+      ) : null}
+      <div className="relative z-[1] shrink-0">
       <ConversationTabStrip
         container={container}
         paneIndex={paneIndex}
@@ -1964,39 +2632,52 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
         conversations={conversations}
         onRename={onRenameConversation}
         trailing={
-          canOverrideConversationSystemPrompt ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              onClick={() => setSystemPromptDialogOpen(true)}
-              disabled={!hasDetail}
-              aria-label={t("conversations.custom_prompt.edit_aria")}
-              title={t("conversations.custom_prompt.edit_aria")}
-            >
-              <Pencil className="size-4" />
-            </Button>
-          ) : null
+          <div className="flex items-center gap-0.5">
+            {canOverrideConversationSystemPrompt ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className={cn(
+                  "relative size-7 rounded-full text-[var(--ds-icon)] hover:text-[var(--ds-text-primary)]",
+                  Boolean(conversationSystemPrompt?.trim()) && "text-primary",
+                )}
+                onClick={() => setSystemPromptDialogOpen(true)}
+                disabled={!hasDetail}
+                aria-label={t("conversations.custom_prompt.edit_aria")}
+                title={
+                  Boolean(conversationSystemPrompt?.trim())
+                    ? t("conversations.custom_prompt.button_active")
+                    : t("conversations.custom_prompt.edit_aria")
+                }
+              >
+                <Pencil className="size-3.5" />
+                {Boolean(conversationSystemPrompt?.trim()) ? (
+                  <span className="absolute top-1 right-1 size-1.5 rounded-full bg-primary" />
+                ) : null}
+              </Button>
+            ) : null}
+            {activeWorkspace ? <WorkspaceFilesButton iconOnly /> : null}
+          </div>
         }
       />
+      </div>
 
       <div
         className={cn(
-          "flex flex-1 flex-col min-h-0 overflow-hidden",
+          "relative z-[1] flex flex-1 flex-col min-h-0 overflow-hidden",
           isNewChat && "justify-center",
         )}
       >
-        {!isNewChat && (
-          <>
-            {canOverrideConversationSystemPrompt && hasDetail ? (
-              <ConversationSystemPromptButton
-                value={conversationSystemPrompt}
-                onSave={handleSaveConversationSystemPromptValue}
-              />
-            ) : null}
-            <div className="relative flex min-h-0 flex-1">
-              <ConversationTimeline
+        {/* 新对话首页没有消息区,但保活的会话视图不卸载:藏在后面,回到会话时还在。 */}
+        <div
+          className={cn(
+            isNewChat ? "invisible absolute inset-0 [content-visibility:hidden]" : "relative flex min-h-0 flex-1",
+          )}
+        >
+              <RetainedTimelines
                 activeId={activeId}
+                hidden={isNewChat}
                 isHomeRoute={paneIsHome}
                 settings={settings}
                 onEdit={handleStartEdit}
@@ -2007,27 +2688,42 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
                 onTranslate={handleTranslateMessage}
                 onToolApproval={handleToolApproval}
               />
-            </div>
-          </>
-        )}
+        </div>
 
-        <div>
-          {isNewChat &&
-            (activeWorkspace ? (
-              <WorkspaceEmptyState workspace={activeWorkspace} onPrompt={handleClickSuggestion} />
-            ) : (
-              <div className="mb-6 text-center">
-                <EmptyGreeting />
-              </div>
-            ))}
+        <div ref={composerDockRef}>
+          {isNewChat ? (
+            <div className="rk-content-enter rk-content-enter--conversation">
+              {activeWorkspace ? (
+                <WorkspaceEmptyState workspace={activeWorkspace} seedKey={draftKey} />
+              ) : (
+                <div className="mb-6 text-center">
+                  <EmptyGreeting scope="chat" seedKey={draftKey} />
+                </div>
+              )}
+            </div>
+          ) : null}
           {/* 分块 TTS 播放条是全局单例状态,只挂在聚焦窗格,避免分栏时重复显示。 */}
           {focused ? <TtsPlayBar /> : null}
           {/* pi 引擎瞬态状态条(P5):按窗格各自订阅本会话状态,分栏互不串扰。 */}
           <EngineStatusBar conversationId={activeId} />
+          {/* 插件界面(P5.5):对话框卡、状态条目、挂件。同样按窗格订阅。 */}
+          <EnginePluginPanel conversationId={activeId} />
+          {/* 语音模式横幅(免提对话循环;进退场均有动画)。 */}
+          <PresenceSurface show={Boolean(voiceActive && activeId)} preset="scale">
+            <VoiceModeBanner onEnd={() => voiceMode.stop()} onRetry={handleToggleVoiceMode} />
+          </PresenceSurface>
           <ChatInputArea
             draftKey={draftKey}
             slashCommands={slashCommands}
             onSlashCommand={handleSlashCommand}
+            /* 消息发送队列贴片:渲染在输入卡上沿外侧(左右内缩、下沿被卡片盖住,自带
+               叠色色差),读作「附着在输入框上的队列」而非输入框的一部分。条件带 items
+               长度——空队列不给插槽,否则输入卡上方会留一条空贴片。 */
+            queueSlot={
+              activeId && conversationMessageQueue && conversationMessageQueue.items.length > 0 ? (
+                <MessageQueuePanel conversationId={activeId} queue={conversationMessageQueue} />
+              ) : null
+            }
             isGenerating={conversationIsGenerating}
             disabled={detailLoading || Boolean(detailError)}
             isEditing={Boolean(editingSession)}
@@ -2056,6 +2752,9 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
             }
             onCompressConversation={hasMessages ? handleCompressConversation : undefined}
             getOptimizeContext={getOptimizeContext}
+            conversationId={activeId}
+            onToggleVoiceMode={activeId && (voiceCapable || voiceActive) ? handleToggleVoiceMode : undefined}
+            voiceModeActive={voiceActive}
           />
         </div>
       </div>
@@ -2083,7 +2782,7 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
             <div
               key={zone}
               className={cn(
-                "pointer-events-none absolute inset-y-1 flex items-center justify-center rounded-xl transition-all duration-150",
+                "pointer-events-none absolute inset-y-1 flex items-center justify-center rounded-xl transition-[background-color,box-shadow]",
                 zone === "left" && "left-1 w-1/4",
                 zone === "center" && "left-1/4 right-1/4",
                 zone === "right" && "right-1 w-1/4",
@@ -2093,7 +2792,7 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
               )}
             >
               {dropZone === zone ? (
-                <span className="rounded-full bg-[var(--ds-surface-100)] px-2.5 py-1 text-mini font-medium text-[var(--ds-text-secondary)] shadow-[var(--ds-elevation-100)]">
+                <span className="rikkahub-animate-scale-in rounded-full bg-[var(--ds-surface-elevated)] px-2.5 py-1 text-mini font-medium text-[var(--ds-text-secondary)] shadow-[var(--ds-elevation-100)]">
                   {t(
                     zone === "center"
                       ? "workspace.tabs.drop_hint_merge"
@@ -2123,7 +2822,23 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
             {/* P5:工作区会话走 pi 原生压缩,目标 Token/保留最近消息是 UI 历史压缩的
                 参数(服务端忽略),隐藏以免误导;额外要求透传为压缩自定义指示。 */}
             {!isWorkspaceConversation ? (
-              <>
+              <div>
+                <button
+                  type="button"
+                  aria-expanded={compressAdvancedOpen}
+                  className="flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                  onClick={() => setCompressAdvancedOpen((open) => !open)}
+                >
+                  {t("conversations.compress.advanced")}
+                  <ChevronDown
+                    className={cn(
+                      "size-3.5 transition-transform duration-(--ds-duration-base) ease-(--ds-ease-soft)",
+                      compressAdvancedOpen && "rotate-180",
+                    )}
+                  />
+                </button>
+                <Collapse open={compressAdvancedOpen}>
+                <div className="space-y-5 pt-3">
                 <div className="space-y-2">
                   <div className="text-sm font-medium">{t("conversations.compress.target_tokens")}</div>
                   <div className="grid grid-cols-4 gap-2">
@@ -2162,7 +2877,9 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
                     ))}
                   </div>
                 </div>
-              </>
+                </div>
+                </Collapse>
+              </div>
             ) : null}
             <label className="block space-y-2">
               <span className="text-sm font-medium">
@@ -2258,6 +2975,21 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
             placeholder={t("conversations.custom_prompt.dialog_placeholder")}
           />
           <DialogFooter>
+            {Boolean(conversationSystemPrompt?.trim()) ? (
+              <Button
+                type="button"
+                variant="ghost"
+                className="mr-auto text-muted-foreground hover:text-destructive"
+                onClick={() => {
+                  void handleSaveConversationSystemPromptValue("").then(() =>
+                    setSystemPromptDialogOpen(false),
+                  );
+                }}
+                disabled={!activeId}
+              >
+                {t("conversations.custom_prompt.clear")}
+              </Button>
+            ) : null}
             <Button variant="outline" onClick={() => setSystemPromptDialogOpen(false)}>
               {t("conversations.custom_prompt.cancel")}
             </Button>
@@ -2274,11 +3006,12 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
 
 function ConversationsPageInner() {
   const { t } = useTranslation("page");
+  const activeWallpaperMode = useActiveWallpaperMode();
   const navigate = useNavigate();
   const { id: routeId } = useParams();
   const isHomeRoute = !routeId;
   const isMobile = useIsMobile();
-  const { panel, closePanel } = useWorkbench();
+  const { panel, sizeMode: workbenchSizeMode, closePanel } = useWorkbench();
 
   const { settings, assistants, currentAssistantId, currentAssistant } = useCurrentAssistant();
   const { conversations, activeId, setActiveId, loading, error, hasMore, loadMore, refreshList } =
@@ -2351,6 +3084,7 @@ function ConversationsPageInner() {
       const current = Math.max(0, Math.min(store.focusedPane[container] ?? 0, count - 1));
       if (store.activeTab === container && current === index) return;
       const target = store.focusPane(container, index);
+      if (target) warmConversationStream(target);
       setActiveId(target);
       navigate(target ? `/c/${target}` : "/");
     },
@@ -2359,7 +3093,8 @@ function ConversationsPageInner() {
 
   React.useEffect(() => {
     const base = t("conversations.meta.title");
-    document.title = activeConversation?.title ? `${activeConversation.title} - ${base}` : base;
+    const shownTitle = conversationTitleOrEmpty(activeConversation?.title);
+    document.title = shownTitle ? `${shownTitle} - ${base}` : base;
     return () => {
       document.title = base;
     };
@@ -2367,6 +3102,7 @@ function ConversationsPageInner() {
 
   const handleSelect = React.useCallback(
     (id: string, messageId?: string) => {
+      warmConversationStream(id);
       setActiveId(id);
       // 搜索命中带 messageId 时通过 URL query 传给详情页,加载完成后滚到那条消息位置
       // (对齐安卓);普通点击不带 messageId,维持原"进入会话滚底部"行为。
@@ -2410,7 +3146,7 @@ function ConversationsPageInner() {
         undefined,
         { timeout: 120_000 },
       );
-      // 有活跃订阅(当前打开/未来其它页签)才需要重取,refreshConversation 对未订阅 id 空操作
+      // 有活跃订阅(本列/分栏其它列)才需要重取,refreshConversation 对未订阅 id 空操作
       refreshConversation(conversationId);
       refreshList();
     },
@@ -2447,6 +3183,7 @@ function ConversationsPageInner() {
       });
       evictConversations([conversationId]);
       useContainerTabsStore.getState().forgetConversation(conversationId);
+      useEditingStore.getState().endEditMany([conversationId]);
       if (conversationId === activeId) {
         setActiveId(null);
         setHomeDraftId(createHomeDraftId());
@@ -2465,6 +3202,7 @@ function ConversationsPageInner() {
         ids: conversationIds,
       });
       evictConversations(conversationIds);
+      useEditingStore.getState().endEditMany(conversationIds);
       for (const id of conversationIds) useContainerTabsStore.getState().forgetConversation(id);
       if (activeId && conversationIds.includes(activeId)) {
         setActiveId(null);
@@ -2495,6 +3233,7 @@ function ConversationsPageInner() {
     if (index === -1) return;
     const target = containerConversations[index + direction];
     if (!target) return;
+    warmConversationStream(target.id);
     setActiveId(target.id);
     navigate(`/c/${target.id}`);
   };
@@ -2544,20 +3283,12 @@ function ConversationsPageInner() {
 
   const hasWorkbenchPanel = Boolean(panel);
   const workbenchPanelRef = React.useRef<PanelImperativeHandle | null>(null);
-  // 用户上次调整的工作台宽度(占组宽百分比),关闭再打开时恢复。
-  const workbenchWidthRef = React.useRef(WORKBENCH_DEFAULT_WIDTH_PCT);
+  // 用户手动拖拽过的工作台宽度(未拖过时为 null,按 compact=25% / expanded=38% 两段式自动伸缩)。
+  const userDraggedWorkbenchWidthRef = React.useRef<number | null>(null);
+  const programmaticResizeTargetRef = React.useRef<number | null>(null);
   // 一级分栏的组面板组:新组成立即与它组等宽(用户抱怨"拆完两栏不对称")。
   const outerGroupRef = React.useRef<GroupImperativeHandle | null>(null);
 
-  // 工作台开合的根治方案(用户反馈:关闭后空间不回收/拖到边缘后重开只剩一条缝):
-  // react-resizable-panels v4 的三个坑一起踩过——
-  //   1. 数字尺寸按"像素"解析(字符串才是百分比),原 defaultSize={36}/minSize={24}
-  //      全是像素级碎宽,面板可被拖成任意残缝;
-  //   2. 动态 defaultSize 在 Panel 的重注册依赖里,每次开关都触发 unregister/register,
-  //      清空宽度记忆并与命令式调用竞态——关闭后 collapse() 的结果被重注册布局盖掉;
-  //   3. expand() 仅在当前尺寸"恰好等于 collapsedSize"时动作,残缝宽度让它彻底失灵。
-  // 因此:约束全部改为静态百分比字符串(杜绝重注册),开合一律用无前置条件的 resize()
-  // 显式驱动,宽度记忆由 onResize 维护。
   React.useEffect(() => {
     if (isMobile) return;
 
@@ -2565,11 +3296,21 @@ function ConversationsPageInner() {
     if (!workbenchPanel) return;
 
     if (panel) {
-      workbenchPanel.resize(`${workbenchWidthRef.current}%`);
+      const autoTarget =
+        workbenchSizeMode === "expanded" ? WORKBENCH_EXPANDED_WIDTH_PCT : WORKBENCH_COMPACT_WIDTH_PCT;
+      const target =
+        userDraggedWorkbenchWidthRef.current !== null
+          ? workbenchSizeMode === "expanded"
+            ? Math.max(userDraggedWorkbenchWidthRef.current, WORKBENCH_EXPANDED_WIDTH_PCT)
+            : userDraggedWorkbenchWidthRef.current
+          : autoTarget;
+      programmaticResizeTargetRef.current = target;
+      workbenchPanel.resize(`${target}%`);
     } else {
+      programmaticResizeTargetRef.current = 0;
       workbenchPanel.resize("0%");
     }
-  }, [panel, isMobile]);
+  }, [panel, workbenchSizeMode, isMobile]);
 
   // 一级分栏对称初值(用户反馈:拖出一级分栏后两栏不是默认对称摆放):
   // v4 的动态面板仅保证 minSize 合规,新组会按比例摊薄既有宽度(如 95/5 拆成 90/5/5)。
@@ -2648,221 +3389,271 @@ function ConversationsPageInner() {
   };
 
   return (
-    <SidebarProvider defaultOpen className="h-svh overflow-hidden">
-      <GlobalDropZone
-        draftKey={focusedDraftKey}
-        disabled={focusedDetailLoading || Boolean(focusedDetailError)}
-      />
-      <RenameConversationDialog
-        open={renameOpen}
-        onOpenChange={setRenameOpen}
-        currentTitle={conversations.find((c) => c.id === activeId)?.title ?? ""}
-        onConfirm={(nextTitle) => {
-          if (!activeId) return;
-          void handleUpdateConversationTitle(activeId, nextTitle);
-        }}
-      />
-      <ConversationSidebar
-        conversations={containerConversations}
-        activeId={activeId}
-        loading={loading}
-        error={error}
-        hasMore={hasMore}
-        loadMore={loadMore}
-        userName={
-          settings?.displaySetting.userNickname?.trim() || t("conversations.user.default_name")
-        }
-        userAvatar={settings?.displaySetting.userAvatar}
-        assistants={assistants}
-        assistantTags={settings?.assistantTags ?? []}
-        currentAssistantId={currentAssistantId}
-        onSelect={handleSelect}
-        onAssistantChange={handleAssistantChange}
-        onPin={handleTogglePinConversation}
-        onRegenerateTitle={handleRegenerateConversationTitle}
-        onMoveToAssistant={handleMoveConversation}
-        onUpdateTitle={handleUpdateConversationTitle}
-        onDelete={handleDeleteConversation}
-        onDeleteMany={handleDeleteConversations}
-        onCreateConversation={handleCreateConversation}
-        webAuthEnabled={settings?.webServerJwtEnabled === true}
-      />
-      <SidebarInset className="flex min-h-svh flex-col overflow-hidden bg-transparent pt-1.5 pr-2 pb-2 pl-2">
-        {/* I1 窗控带:与画布同色(透明露底),右缘窗控钮;I4 减高 1/3(pt-1.5+22=28px),
-            与侧栏品牌行(h-7 上提 4px)垂直中心平齐。浏览器预览下组件返回 null。 */}
-        <WindowControlsBar />
-        {/* NewMax 内容列 = on-surface 着色 wrapper(撞色带):一级标签行浮在带顶,
-            下方白面板盖住其余部分,于是"带"只在标签行处露出;四周 SidebarInset 的
-            pt/pr/pb/pl 留出画布边距(左侧即侧栏与面板之间的 gap)。
-            L 轮分区模型:分栏时每组是一块同款"撞色带 + 白面板"的独立单元(自己的一级
-            标签栏只列本组成员 + 自己的内容列),与二级分栏"每列一条会话标签栏"同构;
-            组间由画布色缝隙分隔 —— "两个组"是比"同组两列"更重的边界。 */}
-        {groups.length === 1 || isMobile ? (
-          <div className="relative isolate flex min-h-0 flex-1 flex-col rounded-[18px] bg-[var(--ds-on-surface)] pt-[2px]">
-            {/* 一级容器标签行:窗控/拖拽由上方 WindowControlsBar 负责,本行纯交互。
-                z-[3] 压过白面板的 elevation-100 外环阴影(NewMax 同款层级):否则那道
-                0.5px 暗环会横穿焦点标签与面板的连接处,连体处凭空多出一条缝。 */}
-            <div className="relative z-[3] flex h-[31px] shrink-0 items-end gap-1 px-1">
-              <CollapsedSidebarTrigger />
-              <div className="relative flex h-full min-w-0 flex-1 items-end">
-                <ContainerTabBar
-                  group={groups[0] ?? [CHAT_CONTAINER]}
-                  groupIndex={0}
-                  ghostTabs={ghostTabs}
-                  headerTrailing={<ContainerPlusMenu />}
-                />
-              </div>
-            </div>
-            {/* 白色圆角内容面板:surface-200 底 + elevation-100,盖住撞色带主体,
-                焦点页签经连接条与面板连体;底部圆角与 wrapper 的 18px 对齐。
-                分栏:面板内是 1..MAX_PANES 个会话列(同容器的二级窗格)+ 工作台面板的横向可调组。 */}
-            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-t-[16px] rounded-b-[18px] bg-[var(--ds-surface-200)] shadow-[var(--ds-elevation-100)]">
-              {!isMobile ? (
-                <ResizablePanelGroup orientation="horizontal" className="min-h-0 flex-1">
-                  {columns.map((column, index) => (
-                    <React.Fragment key={`${column.container}:${column.paneIndex}`}>
-                      {index > 0 ? <ResizableHandle /> : null}
-                      <ResizablePanel
-                        id={`conversation-column-${column.container}-${column.paneIndex}`}
-                        minSize="18%"
-                        className="flex min-h-0 flex-col"
-                      >
-                        {renderColumn(column)}
-                      </ResizablePanel>
-                    </React.Fragment>
-                  ))}
-                  <ResizableHandle
-                    withHandle
-                    className={cn(!hasWorkbenchPanel && "pointer-events-none opacity-0")}
+    <div data-app-shell="" className="relative flex h-full flex-col overflow-clip bg-[var(--ds-app-shell-surface)]">
+      <AppShellWallpaperUnderlay />
+      {/* 顶带(用户产品决策):Logo 品牌行 + 窗口控制钮直接坐在画布上,不属于任何卡片;
+          侧栏卡片自其下方(头像行)起。整带即窗口拖拽区,双击最大化行为不变。
+          data-app-titlebar:窗口 chrome 的标记——设置模态遮罩从带下缘起算,模态打开时
+          这条带豁免 body 级 pointer-events 锁(app.css),始终可拖可点。 */}
+      <div
+        data-app-titlebar=""
+        {...windowDragRegionProps()}
+        className="relative z-[1] flex h-[var(--app-band-h)] shrink-0 select-none items-start"
+      >
+        {/* 三页同源坐标:品牌行左 16px/距顶 4px(= 设置/图像页的 px-4 pt-1),窗控
+            mt-1.5/mr-2 与两页逐字相同(距顶 6px/右 8px)——顶带只是换了宿主,Logo 与
+            [– □ ✕] 的位置高度不变。 */}
+        <SidebarBrandRow className="ml-4 mt-1" />
+        <WindowControlsBar className="ml-auto mt-1.5 mr-2" />
+      </div>
+      <SidebarProvider defaultOpen className="relative z-[1] min-h-0 flex-1 overflow-clip">
+        <GlobalDropZone
+          draftKey={focusedDraftKey}
+          disabled={focusedDetailLoading || Boolean(focusedDetailError)}
+        />
+        <RenameConversationDialog
+          open={renameOpen}
+          onOpenChange={setRenameOpen}
+          currentTitle={conversationTitleOrEmpty(conversations.find((c) => c.id === activeId)?.title)}
+          onConfirm={(nextTitle) => {
+            if (!activeId) return;
+            void handleUpdateConversationTitle(activeId, nextTitle)
+              .then(() => toast.success(t("common:conversation_sidebar.title_updated")))
+              .catch((err) =>
+                toast.error(
+                  err instanceof Error ? err.message : t("common:conversation_sidebar.title_update_failed"),
+                ),
+              );
+          }}
+        />
+        <ConversationSidebar
+          conversations={containerConversations}
+          activeId={activeId}
+          loading={loading}
+          error={error}
+          hasMore={hasMore}
+          loadMore={loadMore}
+          userName={
+            settings?.displaySetting.userNickname?.trim() || t("conversations.user.default_name")
+          }
+          userAvatar={settings?.displaySetting.userAvatar}
+          assistants={assistants}
+          assistantTags={settings?.assistantTags ?? []}
+          currentAssistantId={currentAssistantId}
+          onSelect={handleSelect}
+          onAssistantChange={handleAssistantChange}
+          onPin={handleTogglePinConversation}
+          onRegenerateTitle={handleRegenerateConversationTitle}
+          onMoveToAssistant={handleMoveConversation}
+          onUpdateTitle={handleUpdateConversationTitle}
+          onDelete={handleDeleteConversation}
+          onDeleteMany={handleDeleteConversations}
+          onCreateConversation={handleCreateConversation}
+          webAuthEnabled={settings?.webServerJwtEnabled === true}
+        />
+        <SidebarInset className="flex min-h-0 flex-1 flex-col overflow-hidden bg-transparent pr-2 pb-2 pl-2">
+          {/* 窗控与品牌行已上移到画布顶带;此处只余主卡。 */}
+          {/* 内容列 = on-surface 着色 wrapper(撞色带):一级标签行浮在带顶,
+              下方白面板盖住其余部分,于是"带"只在标签行处露出;四周 SidebarInset 的
+              pt/pr/pb/pl 留出画布边距(左侧即侧栏与面板之间的 gap)。
+              L 轮分区模型:分栏时每组是一块同款"撞色带 + 白面板"的独立单元(自己的一级
+              标签栏只列本组成员 + 自己的内容列),与二级分栏"每列一条会话标签栏"同构;
+              组间由画布色缝隙分隔 —— "两个组"是比"同组两列"更重的边界。 */}
+          {groups.length === 1 || isMobile ? (
+            <div className="relative isolate flex min-h-0 flex-1 flex-col rounded-[var(--ds-radius-lg)] bg-[var(--ds-tab-band-bg)] pt-[2px]">
+              {/* 一级容器标签行:窗控/拖拽由上方 WindowControlsBar 负责,本行纯交互。
+                  z-[3] 压过白面板的 elevation-100 外环阴影:否则那道
+                  0.5px 暗环会横穿焦点标签与面板的连接处,连体处凭空多出一条缝。 */}
+              <div className="relative z-[3] flex h-[31px] shrink-0 items-end gap-1 px-1">
+                <CollapsedSidebarTrigger />
+                <div className="relative flex h-full min-w-0 flex-1 items-end">
+                  <ContainerTabBar
+                    group={groups[0] ?? [CHAT_CONTAINER]}
+                    groupIndex={0}
+                    ghostTabs={ghostTabs}
+                    headerTrailing={<ContainerPlusMenu />}
                   />
-                  <ResizablePanel
-                    id="workbench-panel"
-                    defaultSize="0%"
-                    minSize={`${WORKBENCH_MIN_WIDTH_PCT}%`}
-                    maxSize="60%"
-                    collapsible
-                    collapsedSize="0%"
-                    panelRef={workbenchPanelRef}
-                    onResize={(size) => {
-                      // 只记有效宽度:关闭态/收起吸附产生的 0 不覆盖用户偏好。
-                      if (size.asPercentage >= WORKBENCH_MIN_WIDTH_PCT) {
-                        workbenchWidthRef.current = size.asPercentage;
+                </div>
+              </div>
+              {/* 圆角内容宿主:当右侧工作台打开时采用 Layered Sheet Tuck 叠层几何——
+                  外层显现微退后的 --ds-workbench-right-surface,左侧主对话列保留完整右侧 18px 大圆角与
+                  elevation-100 投影(z-[2]),右侧工作台经 .rk-workbench-sheet 向左垫入主卡圆角下方,
+                  中间由隐形拖拽缝(variant="seam")连接,零 1px 静态分割线与 6 点灰块。 */}
+              <div
+                data-primary-pane-frame=""
+                className={cn(
+                  "relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-t-[16px] rounded-b-[var(--ds-radius-lg)] shadow-[var(--ds-elevation-100)]",
+                  isMobile
+                    ? "bg-[var(--ds-primary-pane-surface)]"
+                    : hasWorkbenchPanel && !activeWallpaperMode
+                      ? "bg-[var(--ds-workbench-right-surface)]"
+                      : "bg-transparent",
+                )}
+              >
+                {!isMobile ? (
+                  <ResizablePanelGroup orientation="horizontal" className="min-h-0 flex-1">
+                    {columns.map((column, index) => {
+                      const isRightmostColumn = index === columns.length - 1;
+                      return (
+                        <React.Fragment key={`${column.container}:${column.paneIndex}`}>
+                          {index > 0 ? <ResizableHandle /> : null}
+                          <ResizablePanel
+                            id={`conversation-column-${column.container}-${column.paneIndex}`}
+                            minSize="18%"
+                            className={cn(
+                              "flex min-h-0 flex-col bg-[var(--ds-primary-pane-surface)]",
+                              hasWorkbenchPanel &&
+                                isRightmostColumn &&
+                                "relative z-[2] overflow-hidden rounded-r-[var(--ds-radius-lg)] shadow-[var(--ds-elevation-100)]",
+                            )}
+                          >
+                            {renderColumn(column)}
+                          </ResizablePanel>
+                        </React.Fragment>
+                      );
+                    })}
+                    <ResizableHandle
+                      variant="seam"
+                      className={cn(!hasWorkbenchPanel && "pointer-events-none w-0 mx-0 opacity-0")}
+                    />
+                    <ResizablePanel
+                      id="workbench-panel"
+                      defaultSize="0%"
+                      minSize={`${WORKBENCH_MIN_WIDTH_PCT}%`}
+                      maxSize="62%"
+                      collapsible
+                      collapsedSize="0%"
+                      panelRef={workbenchPanelRef}
+                      onResize={(size) => {
+                        if (size.asPercentage < WORKBENCH_MIN_WIDTH_PCT) return;
+                        const prog = programmaticResizeTargetRef.current;
+                        if (prog !== null && Math.abs(size.asPercentage - prog) < 1.2) {
+                          return;
+                        }
+                        userDraggedWorkbenchWidthRef.current = size.asPercentage;
+                      }}
+                      className={cn("flex min-h-0 flex-col", hasWorkbenchPanel && "rk-workbench-sheet")}
+                    >
+                      {panel ? (
+                        <WorkbenchHost panel={panel} onClose={closePanel} />
+                      ) : null}
+                    </ResizablePanel>
+                  </ResizablePanelGroup>
+                ) : (
+                  // 窄屏不分栏:只渲染焦点列(其它列的状态保留,回宽屏即恢复)。
+                  renderColumn(
+                    columns.find(
+                      (column) =>
+                        column.container === activeContainer && column.paneIndex === focusedPaneIndex,
+                    ) ?? columns[0]!,
+                  )
+                )}
+
+                {isMobile && panel ? (
+                  <Drawer
+                    open={hasWorkbenchPanel}
+                    onOpenChange={(open) => {
+                      if (!open) {
+                        closePanel();
                       }
                     }}
-                    className="flex min-h-0 flex-col"
+                    direction="bottom"
                   >
-                    {panel ? (
+                    <DrawerContent className="h-[85vh] max-h-[85vh]">
                       <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
-                    ) : null}
-                  </ResizablePanel>
-                </ResizablePanelGroup>
-              ) : (
-                // 窄屏不分栏:只渲染焦点列(其它列的状态保留,回宽屏即恢复)。
-                renderColumn(
-                  columns.find(
-                    (column) =>
-                      column.container === activeContainer && column.paneIndex === focusedPaneIndex,
-                  ) ?? columns[0]!,
-                )
-              )}
-
-              {isMobile && panel ? (
-                <Drawer
-                  open={hasWorkbenchPanel}
-                  onOpenChange={(open) => {
-                    if (!open) {
-                      closePanel();
-                    }
-                  }}
-                  direction="bottom"
-                >
-                  <DrawerContent className="h-[85vh] max-h-[85vh]">
-                    <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
-                  </DrawerContent>
-                </Drawer>
-              ) : null}
+                    </DrawerContent>
+                  </Drawer>
+                ) : null}
+              </div>
             </div>
-          </div>
-        ) : (
-          // L 轮分区模型分栏:每组 = 撞色带 wrapper(自己的一级标签栏,渲染本组全部
-          // 标签)+ 白面板(该组焦点容器的二级列);工作台面板与组并列可调。"新建容器"
-          // 入口只在全局焦点组的标签栏上。
-          <ResizablePanelGroup orientation="horizontal" className="relative isolate flex min-h-0 flex-1" groupRef={outerGroupRef}>
-            {groups.map((group, groupIndex) => {
-              const focus = group.includes(activeContainer) ? activeContainer : group[0]!;
-              const groupColumns = columns.filter((column) => column.container === focus);
-              return (
-                // 面板 id 按下标而非焦点容器命名:焦点容器随用户点击切换,若 id 跟着换,
-                // v4 视作新面板注册,宽度记忆全丢。
-                <React.Fragment key={groupIndex}>
-                  {groupIndex > 0 ? (
-                    <ResizableHandle className="w-1.5 bg-transparent after:w-1.5" />
-                  ) : null}
-                  <ResizablePanel
-                    id={`group-panel-${groupIndex}`}
-                    minSize="18%"
-                    className="flex min-h-0 flex-col"
-                  >
-                    <div className="relative isolate flex min-h-0 flex-1 flex-col rounded-[18px] bg-[var(--ds-on-surface)] pt-[2px]">
-                      {/* z-[3] 同单组分支:压过面板阴影外环,连体处不出缝(见上方注释) */}
-                      <div className="relative z-[3] flex h-[31px] shrink-0 items-end gap-1 px-1">
-                        <div className="relative flex h-full min-w-0 flex-1 items-end">
-                          <ContainerTabBar
-                            group={group}
-                            groupIndex={groupIndex}
-                            ghostTabs={group.includes(activeContainer) ? ghostTabs : []}
-                            headerTrailing={group.includes(activeContainer) ? <ContainerPlusMenu /> : null}
-                          />
+          ) : (
+            // L 轮分区模型分栏:每组 = 撞色带 wrapper(自己的一级标签栏,渲染本组全部
+            // 标签)+ 白面板(该组焦点容器的二级列);工作台面板与组并列可调。"新建容器"
+            // 入口只在全局焦点组的标签栏上。
+            <ResizablePanelGroup orientation="horizontal" className="relative isolate flex min-h-0 flex-1" groupRef={outerGroupRef}>
+              {groups.map((group, groupIndex) => {
+                const focus = group.includes(activeContainer) ? activeContainer : group[0]!;
+                const groupColumns = columns.filter((column) => column.container === focus);
+                return (
+                  // 面板 id 按下标而非焦点容器命名:焦点容器随用户点击切换,若 id 跟着换,
+                  // v4 视作新面板注册,宽度记忆全丢。
+                  <React.Fragment key={groupIndex}>
+                    {groupIndex > 0 ? (
+                      <ResizableHandle className="w-1.5 bg-transparent after:w-1.5" />
+                    ) : null}
+                    <ResizablePanel
+                      id={`group-panel-${groupIndex}`}
+                      minSize="18%"
+                      className="flex min-h-0 flex-col"
+                    >
+                      <div className="relative isolate flex min-h-0 flex-1 flex-col rounded-[var(--ds-radius-lg)] bg-[var(--ds-tab-band-bg)] pt-[2px]">
+                        {/* z-[3] 同单组分支:压过面板阴影外环,连体处不出缝(见上方注释) */}
+                        <div className="relative z-[3] flex h-[31px] shrink-0 items-end gap-1 px-1">
+                          <div className="relative flex h-full min-w-0 flex-1 items-end">
+                            <ContainerTabBar
+                              group={group}
+                              groupIndex={groupIndex}
+                              ghostTabs={group.includes(activeContainer) ? ghostTabs : []}
+                              headerTrailing={group.includes(activeContainer) ? <ContainerPlusMenu /> : null}
+                            />
+                          </div>
+                        </div>
+                        <div
+                          data-primary-pane-frame=""
+                          className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-t-[16px] rounded-b-[var(--ds-radius-lg)] bg-[var(--ds-primary-pane-surface)] shadow-[var(--ds-elevation-100)]"
+                        >
+                          <ResizablePanelGroup orientation="horizontal" className="min-h-0 flex-1">
+                            {groupColumns.map((column, index) => (
+                              <React.Fragment key={`${column.container}:${column.paneIndex}`}>
+                                {index > 0 ? <ResizableHandle /> : null}
+                                <ResizablePanel
+                                  id={`conversation-column-${column.container}-${column.paneIndex}`}
+                                  minSize="18%"
+                                  className="flex min-h-0 flex-col"
+                                >
+                                  {renderColumn(column)}
+                                </ResizablePanel>
+                              </React.Fragment>
+                            ))}
+                          </ResizablePanelGroup>
                         </div>
                       </div>
-                      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-t-[16px] rounded-b-[18px] bg-[var(--ds-surface-200)] shadow-[var(--ds-elevation-100)]">
-                        <ResizablePanelGroup orientation="horizontal" className="min-h-0 flex-1">
-                          {groupColumns.map((column, index) => (
-                            <React.Fragment key={`${column.container}:${column.paneIndex}`}>
-                              {index > 0 ? <ResizableHandle /> : null}
-                              <ResizablePanel
-                                id={`conversation-column-${column.container}-${column.paneIndex}`}
-                                minSize="18%"
-                                className="flex min-h-0 flex-col"
-                              >
-                                {renderColumn(column)}
-                              </ResizablePanel>
-                            </React.Fragment>
-                          ))}
-                        </ResizablePanelGroup>
-                      </div>
-                    </div>
-                  </ResizablePanel>
-                </React.Fragment>
-              );
-            })}
-            <ResizableHandle
-              withHandle
-              className={cn("w-1.5 bg-transparent after:w-1.5", !hasWorkbenchPanel && "pointer-events-none opacity-0")}
-            />
-            <ResizablePanel
-              id="workbench-panel"
-              defaultSize="0%"
-              minSize={`${WORKBENCH_MIN_WIDTH_PCT}%`}
-              maxSize="60%"
-              collapsible
-              collapsedSize="0%"
-              panelRef={workbenchPanelRef}
-              onResize={(size) => {
-                // 只记有效宽度:关闭态/收起吸附产生的 0 不覆盖用户偏好。
-                if (size.asPercentage >= WORKBENCH_MIN_WIDTH_PCT) {
-                  workbenchWidthRef.current = size.asPercentage;
-                }
-              }}
-              className="flex min-h-0 flex-col"
-            >
-              {panel ? (
-                <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
-              ) : null}
-            </ResizablePanel>
-          </ResizablePanelGroup>
-        )}
-      </SidebarInset>
-    </SidebarProvider>
+                    </ResizablePanel>
+                  </React.Fragment>
+                );
+              })}
+              <ResizableHandle
+                variant="seam"
+                className={cn(!hasWorkbenchPanel && "pointer-events-none w-0 mx-0 opacity-0")}
+              />
+              <ResizablePanel
+                id="workbench-panel"
+                defaultSize="0%"
+                minSize={`${WORKBENCH_MIN_WIDTH_PCT}%`}
+                maxSize="62%"
+                collapsible
+                collapsedSize="0%"
+                panelRef={workbenchPanelRef}
+                onResize={(size) => {
+                  if (size.asPercentage < WORKBENCH_MIN_WIDTH_PCT) return;
+                  const prog = programmaticResizeTargetRef.current;
+                  if (prog !== null && Math.abs(size.asPercentage - prog) < 1.2) {
+                    return;
+                  }
+                  userDraggedWorkbenchWidthRef.current = size.asPercentage;
+                }}
+                className="flex min-h-0 flex-col"
+              >
+                {panel ? (
+                  <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--ds-radius-lg)] bg-[var(--ds-workbench-right-surface)] shadow-[var(--ds-elevation-100)]">
+                    <WorkbenchHost panel={panel} onClose={closePanel} />
+                  </div>
+                ) : null}
+              </ResizablePanel>
+            </ResizablePanelGroup>
+          )}
+        </SidebarInset>
+        </SidebarProvider>
+    </div>
   );
 }

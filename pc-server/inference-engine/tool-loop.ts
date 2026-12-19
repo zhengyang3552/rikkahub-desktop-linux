@@ -15,12 +15,12 @@
 //     冻结点——此前 Claude/Google 停止后本轮工具仍会执行,违背用户"停止"心智)。
 // 其余仍为纯参数化差异(文案/编码格式等),不做无谓统一。
 import type { Assistant, Message, Provider } from "../foundation/types";
-import { initialApprovalState } from "../tools/approval";
+import { decideAppToolPermission } from "../tools/approval";
 import { toolExecutionErrorPayload } from "../tools/format";
 import { finishReasoningParts } from "./parts";
 import type { StreamHooksWithSink, ToolCall, ToolDispatchContext, ToolResult } from "./events";
 import type { ToolOutputEntry, ToolPart } from "../foundation/types";
-import { jsonBody, textBody } from "../model-providers";
+import { textBody } from "../model-providers";
 import { addLog } from "../api/logs";
 import { touchStream } from "../api/sse";
 import { isRecord } from "../foundation/utils";
@@ -41,11 +41,14 @@ export function mergeTokenUsage(prev: Message["usage"], next: Message["usage"]):
   const contextLimit = nextRec.contextLimit !== undefined ? nextRec.contextLimit : prevRec.contextLimit;
   // generationMs 单调累计(骨架每轮发的都是至今总和),新值>0 覆盖语义天然正确。
   const generationMs = pick("generationMs");
+  // 可选键:两侧都没有时不虚构(不回报写入量的路径与旧数据形状不变)。
+  const cacheWriteTokens = pick("cacheWriteTokens");
   return {
     promptTokens: pick("promptTokens"),
     completionTokens: pick("completionTokens"),
     totalTokens: pick("totalTokens"),
     cachedTokens: pick("cachedTokens"),
+    ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
     ...(contextLimit !== undefined ? { contextLimit: contextLimit as number | null } : {}),
     ...(generationMs > 0 ? { generationMs } : {}),
   };
@@ -65,12 +68,13 @@ export const STREAM_IDLE_TIMEOUT_MS = 120_000;
 async function fetchRoundWithHeaderTimeout(
   adapter: ProviderRoundAdapter,
   requestBody: Record<string, unknown>,
+  requestText: string,
   round: number,
   externalSignal: AbortSignal | undefined,
   nonStream: boolean,
 ): Promise<Response> {
   const timeoutMs = adapter.headerTimeoutMs(requestBody, nonStream);
-  if (timeoutMs <= 0) return adapter.fetchRound(requestBody, round, externalSignal, nonStream);
+  if (timeoutMs <= 0) return adapter.fetchRound(requestBody, round, externalSignal, nonStream, requestText);
   const controller = new AbortController();
   let timeout: ReturnType<typeof setTimeout> | null = null;
   let abortHandler: (() => void) | null = null;
@@ -87,7 +91,7 @@ async function fetchRoundWithHeaderTimeout(
     () => controller.abort(new Error(`响应头超时:${Math.round(timeoutMs / 1000)}s 内未收到上游响应`)),
     timeoutMs,
   );
-  return adapter.fetchRound(requestBody, round, controller.signal, nonStream).finally(cleanup);
+  return adapter.fetchRound(requestBody, round, controller.signal, nonStream, requestText).finally(cleanup);
 }
 
 export function toolCallContext(hooks?: StreamHooksWithSink): ToolDispatchContext | undefined {
@@ -129,8 +133,9 @@ export interface ProviderRoundAdapter {
   /** 请求日志的 requestHeaders 字段。 */
   logHeaders: Record<string, string>;
   /** 发起单轮请求。骨架统一负责"头超时 + 外部 signal 桥接"(R3-1),传入桥接后的 signal;
-   *  adapter 只管拼 url/headers/body 并把 signal 透传给 fetch。 */
-  fetchRound(requestBody: Record<string, unknown>, round: number, signal: AbortSignal | undefined, nonStream?: boolean): Promise<Response>;
+   *  adapter 只管拼 url/headers/body 并把 signal 透传给 fetch。bodyText 是骨架序列化好的
+   *  requestBody(请求日志用的也是它),请求体原样发出时直接用,不要再序列化一遍。 */
+  fetchRound(requestBody: Record<string, unknown>, round: number, signal: AbortSignal | undefined, nonStream: boolean | undefined, bodyText: string): Promise<Response>;
   /** 本轮"响应头超时"预算(ms):上游 TCP 通但迟迟不回响应头时的看门狗;返回 0 表示禁用。
    *  下沉自 OpenAI,三家统一后 Claude/Google 主链路不再无超时裸奔;现三家流式/非流式
    *  均取 600s(2026-08-01 非流式对齐流式)。 */
@@ -150,6 +155,11 @@ export interface ProviderRoundAdapter {
   finishReasoningOnFinal: boolean;
   /** MAX_TOOL_STEPS 超限的报错文案（三家文案不同，冻结）。 */
   exhaustedError: string;
+  /** steering 注入(用户问题②,对齐 Codex pending_input):把「生成中补发」的用户消息
+   *  编码为 provider 特定的 user turn 追加进下一轮请求体(OpenAI messages / Responses
+   *  input / Claude messages / Google contents)。骨架在轮边界(工具批执行完、下一轮
+   *  fetch 前)调用;不实现 = 该 provider 无注入能力(消息留在 FIFO 队列收尾派发兜底)。 */
+  appendSteeringUserTurns?(body: Record<string, unknown>, texts: string[]): Record<string, unknown>;
   /** 专题9:助手"流式输出"开关关闭时的非流式请求体改造(对齐安卓 GenerationHandler 的
    *  stream = assistant.streamOutput)。三家均实现;与 nonStreamFallback(流式失败自动
    *  降级,仅 OpenAI)正交——本能力由用户显式选择,从第一轮起全程非流式。 */
@@ -168,7 +178,7 @@ function logRound(
   adapter: ProviderRoundAdapter,
   round: number,
   startedAt: number,
-  requestBody: Record<string, unknown>,
+  requestText: string,
   fields: { ok: boolean; status: number; responseHeaders?: Record<string, string>; responseBody: string; error?: string },
 ): void {
   addLog({
@@ -182,7 +192,7 @@ function logRound(
     method: "POST",
     requestHeaders: adapter.logHeaders,
     ...(fields.responseHeaders ? { responseHeaders: fields.responseHeaders } : {}),
-    requestBody: jsonBody(requestBody),
+    requestBody: requestText,
     responseBody: fields.responseBody,
     ...(fields.error !== undefined ? { error: fields.error } : {}),
   });
@@ -207,6 +217,22 @@ export async function runStreamingToolLoop(
   // 用户显式选择时 nonStreamFallback 的降级重试不再适用(已经是非流式,降无可降)。
   const userNonStream = assistant.streamOutput === false && adapter.makeNonStreamBody != null;
 
+  // steering 轮边界(用户问题②,对齐 Codex「Pending input is drained into history before
+  // building the next model request」):把本轮回放进请求体后,向协调器要「生成中补发」的
+  // 用户消息文本,由 adapter 编码成 user turn 追加。协调器在同一调用里落库 steer user、把
+  // 落点换到新节点、联动 FIFO 队列(副作用不进引擎层);本函数只拿纯文本。命中即分段:
+  // 返回文本与生成耗时都切到「当前气泡」口径。adapter 无注入能力时不排水(排水即分裂,
+  // 不能注入就不能分裂——消息留在队列由收尾派发兜底)。返回 true = 有注入,循环需继续。
+  const absorbSteering = (result: RoundResult, toolResults: ExecutedToolResult[]): boolean => {
+    if (!adapter.appendSteeringUserTurns) return false;
+    const steerTexts = hooks.onSteerBoundary?.() ?? [];
+    if (steerTexts.length === 0) return false;
+    currentBody = adapter.appendSteeringUserTurns(adapter.encodeNextTurn(result, toolResults), steerTexts);
+    allContent = "";
+    generationMs = 0;
+    return true;
+  };
+
   for (let round = 0; round < MAX_TOOL_STEPS; round += 1) {
     if (signal?.aborted) throw new DOMException("Generation stopped", "AbortError");
     const roundStarted = Date.now();
@@ -216,13 +242,15 @@ export async function runStreamingToolLoop(
       : forceNonStream && adapter.nonStreamFallback
         ? adapter.nonStreamFallback.makeBody(currentBody)
         : currentBody;
+    // 发出去与记日志共用一份序列化结果(长会话的请求体随上下文变长)
+    const requestText = JSON.stringify(requestBody);
 
     let response: Response;
     try {
-      response = await fetchRoundWithHeaderTimeout(adapter, requestBody, round, signal, nonStreamRound);
+      response = await fetchRoundWithHeaderTimeout(adapter, requestBody, requestText, round, signal, nonStreamRound);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      logRound(adapter, round, roundStarted, requestBody, { ok: false, status: 0, responseBody: "", error: detail });
+      logRound(adapter, round, roundStarted, requestText, { ok: false, status: 0, responseBody: "", error: detail });
       if (adapter.nonStreamFallback && !forceNonStream && !userNonStream && !signal?.aborted) {
         forceNonStream = true;
         hooks.sink?.({ kind: "reasoning_delta", text: `${adapter.nonStreamFallback.connectHint} ${detail}` });
@@ -234,7 +262,7 @@ export async function runStreamingToolLoop(
 
     if (!response.ok) {
       const text = await response.text();
-      logRound(adapter, round, roundStarted, requestBody, {
+      logRound(adapter, round, roundStarted, requestText, {
         ok: false,
         status: response.status,
         responseHeaders: Object.fromEntries(response.headers.entries()),
@@ -248,7 +276,7 @@ export async function runStreamingToolLoop(
     try {
       result = await adapter.readRound(response, signal, nonStreamRound);
     } catch (err) {
-      logRound(adapter, round, roundStarted, requestBody, {
+      logRound(adapter, round, roundStarted, requestText, {
         ok: false,
         status: response.status,
         responseHeaders: Object.fromEntries(response.headers.entries()),
@@ -281,7 +309,7 @@ export async function runStreamingToolLoop(
       else hooks.message.usage = mergeTokenUsage(hooks.message.usage, usagePayload);
     }
 
-    logRound(adapter, round, roundStarted, requestBody, {
+    logRound(adapter, round, roundStarted, requestText, {
       ok: true,
       status: response.status,
       responseHeaders: Object.fromEntries(response.headers.entries()),
@@ -300,6 +328,14 @@ export async function runStreamingToolLoop(
 
     if (result.toolCalls.length === 0) {
       if (adapter.finishReasoningOnFinal) finishReasoningParts(hooks.message!);
+      // 最终轮也是边界(Codex needs_follow_up = model_needs_follow_up || has_pending_input):
+      // 模型答完时若有补发待处理,不结束本次生成、不等收尾派发重开一条——在同一生成内
+      // 回放本轮 assistant 正文 + 追加补发 user turn,再采样一轮。用户视角:ai_1 定格、
+      // user_2 落下、ai_2 接着答,与工具轮边界的形态完全一致;停止键仍指向同一条流。
+      if (absorbSteering(result, [])) {
+        round -= 1; // 用户插话触发的再采样不占工具轮预算(预算防的是模型失控循环)
+        continue;
+      }
       return allContent.trim() || "(empty response)";
     }
 
@@ -308,7 +344,7 @@ export async function runStreamingToolLoop(
     // balanced 档依赖参数：危险命令/区外写入才审批）。generateAnswer 看到
     // hasPendingToolApproval 会暂停等用户决定。
     const approvalByCall = new Map(
-      result.toolCalls.map((call) => [call.id, initialApprovalState(call.name, assistant, hooks.conversation, call.arguments)] as const),
+      result.toolCalls.map((call) => [call.id, decideAppToolPermission(call.name, assistant, hooks.conversation, call.arguments)] as const),
     );
     const hasPendingInBatch = [...approvalByCall.values()].some((state) => state.type === "pending");
     // 流内建卡的 provider（Claude）在参数未到时用无参数下界建卡；终局若上调为
@@ -346,7 +382,7 @@ export async function runStreamingToolLoop(
           input: call.arguments,
           output: [],
           // 循环层建卡时参数已齐，直接用终局审批态（含缘由）
-          approvalState: approvalByCall.get(call.id) ?? initialApprovalState(call.name, assistant, hooks.conversation, call.arguments),
+          approvalState: approvalByCall.get(call.id) ?? decideAppToolPermission(call.name, assistant, hooks.conversation, call.arguments),
         };
         finishReasoningParts(hooks.message);
         hooks.sink?.({
@@ -386,7 +422,9 @@ export async function runStreamingToolLoop(
       return allContent.trim() || "";
     }
 
-    currentBody = adapter.encodeNextTurn(result, toolResults);
+    // 工具轮边界:注入发生在本轮所有工具结果之后——与 Codex 的 pending_input 排水位
+    // (assistant 轮回放 + 工具结果 + 用户补发)逐字对齐。无注入时照常编码下一轮。
+    if (!absorbSteering(result, toolResults)) currentBody = adapter.encodeNextTurn(result, toolResults);
   }
 
   throw new Error(adapter.exhaustedError);

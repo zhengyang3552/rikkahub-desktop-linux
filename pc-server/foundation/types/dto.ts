@@ -30,14 +30,32 @@ export type CompactionBoundaryAnnotation = {
   type: "compaction_boundary";
 };
 
+/** 纯文本对话模型遇到用户上传图片、本轮未调用生图工具且未拿到有效 OCR 文本时的后置重提示注解:
+ *  落在模型(ASSISTANT)回复消息上而非用户气泡下,引导一键绑定视觉模型为 OCR 或跳转场景模型设置。
+ *  PC 特有注解,安卓导出时过滤(backup/export.ts PC_ONLY_ANNOTATION_TYPES)。 */
+export type OcrFallbackErrorAnnotation = {
+  type: "ocr_fallback_error";
+  reason: "unconfigured" | "failed";
+  message?: string;
+};
+
 /** 注释判别联合(对齐安卓 UIMessageAnnotation)。 */
-export type UIMessageAnnotation = UrlCitationAnnotation | ModelCallErrorAnnotation | CompactionBoundaryAnnotation;
+export type UIMessageAnnotation =
+  | UrlCitationAnnotation
+  | ModelCallErrorAnnotation
+  | CompactionBoundaryAnnotation
+  | OcrFallbackErrorAnnotation;
 
 /** 专题3 批4:PC 注解判别符注册表(联合类型的运行时镜像)。UIMessageAnnotation 新增
  *  成员而不登记于此 = 编译失败(下方双向断言);登记后 android-contract-sync.test.ts
  *  会强制声明其安卓兼容性(安卓已知类型 or 导出过滤黑名单)。这样"新功能忘了惦记
  *  备份契约"会在编译/测试期爆炸,而不是在用户导入 APP 时爆炸。 */
-export const PC_MESSAGE_ANNOTATION_TYPES = ["url_citation", "model_call_error", "compaction_boundary"] as const;
+export const PC_MESSAGE_ANNOTATION_TYPES = [
+  "url_citation",
+  "model_call_error",
+  "compaction_boundary",
+  "ocr_fallback_error",
+] as const;
 type AssertTrue<T extends true> = T;
 type MutuallyEqual<A extends string, B extends string> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
 export type _AnnotationRegistryComplete = AssertTrue<
@@ -50,6 +68,10 @@ export type TokenUsage = {
   completionTokens: number;
   cachedTokens: number;
   totalTokens: number;
+  /** 缓存写入量(已含在 promptTokens 内;Anthropic 口径即 cache_creation_input_tokens)。目前只有
+   *  工作区 pi 路径采集(事件桥 mapPiUsage);缺省 = 零或未回报。给 APP 的备份原样透传,
+   *  APP 端按未知键忽略。 */
+  cacheWriteTokens?: number;
   /** true = 本地字数折算的估算值(厂商未回报 usage,见 conversations/helpers.ts ensureUsage);
    *  统计页命中率分母与前端上下文用量条均排除估算记录。 */
   estimated?: boolean;
@@ -73,6 +95,22 @@ export type MessageNodeDto = Omit<MessageNode, "messages"> & {
   messages: MessageDto[];
 };
 
+/** 消息发送队列的线上快照项(生成中补发排队;preview/hasAttachments 由后端派生,前端直接渲染)。 */
+export type MessageQueueItemDto = {
+  id: string;
+  preview: string;
+  hasAttachments: boolean;
+  createdAt: number;
+};
+
+/** 消息发送队列线上快照。纯内存态(不落库),随会话 SSE 快照直通;队空 = null(前端隐藏面板)。
+ *  held:队列停摆原因——failed(上一条生成失败自动暂停,错误恢复语境)/ interrupted(用户主动
+ *  停止后的冻结,中性提示)/ null(正常排队,当前回复结束后自动依次发送)。恢复动作同为 resume。 */
+export type MessageQueueSnapshotDto = {
+  items: MessageQueueItemDto[];
+  held: "failed" | "interrupted" | null;
+} | null;
+
 /** 会话详情:GET conversations/:id 响应与会话 SSE snapshot 载荷。
  *  I-2(专题2)窗口化:快照可能只携带最近若干节点,messages[0] 的绝对节点下标为
  *  nodesOffset(缺省/0 = 从头完整);nodeStamps 为**全部**节点的内容戳清单(与绝对
@@ -83,6 +121,8 @@ export type ConversationDto = Omit<Conversation, "messages"> & {
   isGenerating: boolean;
   nodesOffset?: number;
   nodeStamps?: string[];
+  /** 消息发送队列快照(瞬态,内存态)。生成中补发排队的面板数据源;队空为 null。 */
+  messageQueue?: MessageQueueSnapshotDto;
 };
 
 /** GET conversations/:id/nodes 响应:窗口化快照的向上翻页分片(专题2 I-2)。
@@ -213,6 +253,32 @@ export type AppErrorPushEventDto = {
   error: AppErrorDto;
 };
 
+// ── MCP 连接健康(7.2)───────────────────────────────────────────────
+
+/** MCP 故障分类(与 tools/mcp-health.ts McpFailureKind 对齐;前端按它渲染人话)。 */
+export type McpFailureKindDto =
+  | "network_transient"
+  | "auth_expired"
+  | "server_unavailable"
+  | "config_error"
+  | "unknown";
+
+/** 单台 MCP 服务器的健康快照(mcp_health 事件 + /api/events 初始帧的元素)。 */
+export type McpHealthEntryDto =
+  | { status: "ready" }
+  | { status: "reconnecting"; attempt: number; maxAttempts: number }
+  | {
+      status: "failed";
+      kind: McpFailureKindDto;
+      retryable: boolean;
+      message: string;
+      consecutiveFailures: number;
+      checkedAt: number;
+    };
+
+/** mcp_health 事件载荷:serverId → 健康项。只含"被启用且被某助手选中"的服务器(决策①)。 */
+export type McpHealthSnapshotDto = Record<string, McpHealthEntryDto>;
+
 // ── SSE 事件载荷 ───────────────────────────────────────────────────
 
 /** 会话列表 SSE:invalidate 事件(前端收到后重拉列表)。 */
@@ -292,8 +358,9 @@ export type EngineStatusEventDto =
   | {
       busy: true;
       /** awaiting_approval(域4-1):审批挂起期间持续——外显等待,供侧栏/标签双态点
-       *  与桌面通知消费。与 events.ts EngineStatus 同构。 */
-      phase: "compacting" | "retrying" | "awaiting_approval";
+       *  与桌面通知消费。与 events.ts EngineStatus 同构。unresponsive(P7.2.6):引擎宿主进程无响应,
+       *  在途调用还在等它缓过来(一直不答会被强杀重启)。 */
+      phase: "compacting" | "retrying" | "awaiting_approval" | "unresponsive";
       /** compacting:manual/threshold/overflow;retrying 无。 */
       reason?: string;
       /** retrying:第几次/共几次。 */
@@ -308,4 +375,34 @@ export type EngineStatusEventDto =
       toolCallId?: string;
       toolName?: string;
       summary?: string;
+      /** awaiting_approval:等的是插件的对话框(不是工具审批);source 是发问的插件 id,认领不到为空串。 */
+      dialog?: { source: string };
     };
+
+/** 插件对话框的内容(与 engines/contract 的 EngineDialogRequest 同构,conversations/engine-interaction 赋值校验)。 */
+export type EngineUiDialogRequestDto =
+  | { kind: "select"; title: string; options: string[] }
+  | { kind: "confirm"; title: string; message: string }
+  | { kind: "input"; title: string; placeholder?: string }
+  | { kind: "editor"; title: string; prefill?: string };
+
+/** 会话详情 SSE:插件界面状态(事件名 engine-ui,P5.5)。每次变化发整份,空数组 / null = 没有。
+ *  瞬态:不落库、不进快照与备份,SSE 连接时补发当前状态。source 是插件 id(认领不到为空串)。 */
+export type EngineUiStateEventDto = {
+  conversationId: string;
+  dialogs: Array<{ requestId: string; source: string; request: EngineUiDialogRequestDto; startedAt: number }>;
+  statuses: Array<{ source: string; key: string; text: string }>;
+  widgets: Array<{ source: string; key: string; lines: string[] }>;
+  working: string | null;
+};
+
+/** 会话详情 SSE:插件通知(事件名 engine-notify,P5.5)。前端提示一次,不留存。 */
+export type EngineUiNotifyEventDto = {
+  conversationId: string;
+  source: string;
+  message: string;
+  level: "info" | "warning" | "error";
+};
+
+/** POST /api/conversations/:id/ui-response:回答插件对话框。select / input / editor 的 value 是字符串,confirm 是布尔。 */
+export type EngineUiResponseDto = { requestId: string; cancelled: true } | { requestId: string; cancelled?: false; value: string | boolean };

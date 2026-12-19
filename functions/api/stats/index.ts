@@ -6,8 +6,16 @@
 //   - 留存/滚动留存用 CTE 一次展开,替代 N+1;
 //   - 所有独立查询 Promise.all 并行;
 //   - trends 按日期区间补零:没有 ping 的日子(服务中断/零活跃)也要画成 0,
-//     否则趋势图直接跳过该天,视觉上"看不出出过事"。
+//     否则趋势图直接跳过该天,视觉上"看不出出过事"。已知采集故障日(OUTAGE_DATES)
+//     是唯一例外:整日剔除而非画 0——故障日的"无数据"不是"零日活"。
 import { isAuthorized, isValidDate, addDays } from "../../_lib";
+
+// 已知采集故障日:2026-11-27/28。v6 发版 push 即自动部署了引用 engine_restarts 列的
+// 新 functions,而 D1 的 0004 迁移未先执行,/ping 与 /api/stats 缺列全 500;客户端
+// 失败静默不补报,两日数据从未入库。这些天从逐日序列里整日剔除(曲线跨过空窗),
+// 不按补零画成 0 的假谷。只登记"采集链路整体故障"的日子;真实的零活跃日不属于
+// 这里(补零是有意设计,见文件头)。
+const OUTAGE_DATES = new Set(["2026-11-27", "2026-11-28"]);
 
 export const onRequest = async (context) => {
   const url = new URL(context.request.url);
@@ -213,11 +221,12 @@ export const onRequest = async (context) => {
         "COUNT(DISTINCT device_id) AS base " +
         "FROM pings WHERE date BETWEEN ? AND ? " + allAnd
       ).bind(sevenDaysAgo, today, ...allBinds).first(),
-      // 质量趋势:逐日失败数 / 消息数 / 平均使用时长。时长优先取 active_minutes
+      // 质量趋势:逐日失败数 / 消息数 / 引擎进程重启次数 / 平均使用时长。时长优先取 active_minutes
       // (分钟级,窗口激活口径,0003 迁移新增);老客户端只报 hb,回退 hb×10 粗估。
       // 两口径混算期(用户逐步升级)均值会向真实值回落,属预期。
       DB.prepare(
-        "SELECT date, SUM(err_count) AS errs, SUM(msg_count) AS msgs, " +
+        "SELECT date, SUM(err_count) AS errs, SUM(msg_count) AS msgs, SUM(engine_restarts) AS restarts, " +
+        "COUNT(DISTINCT CASE WHEN engine_restarts > 0 THEN device_id END) AS restart_devices, " +
         "ROUND(AVG(CASE WHEN active_minutes > 0 THEN active_minutes * 1.0 " +
         "               WHEN hb_count > 0 THEN hb_count * 10.0 END), 0) AS avg_minutes " +
         "FROM pings WHERE date BETWEEN ? AND ? " + allAnd + " GROUP BY date ORDER BY date"
@@ -307,15 +316,19 @@ export const onRequest = async (context) => {
 };
 
 // 把趋势行按 [start, end] 逐日补零(缺行 = 当日零活跃)。上限 1000 天防失控。
+// OUTAGE_DATES 里的日子整日剔除(连同万一存在的残行,双保险):采集故障日无数据
+// ≠ 零日活。
 function zeroFillTrends(rows, start, end) {
-  const by = new Map(rows.map((r) => [r.date, r]));
+  const by = new Map(rows.filter((r) => !OUTAGE_DATES.has(r.date)).map((r) => [r.date, r]));
   const out = [];
   let d = start;
   for (let i = 0; i < 1000 && d <= end; i++) {
-    out.push(by.get(d) ?? {
-      date: d, dau: 0, eff_dau: 0, new_users: 0, returning_users: 0,
-      total_msgs: 0, win_users: 0, linux_users: 0, mac_users: 0,
-    });
+    if (!OUTAGE_DATES.has(d)) {
+      out.push(by.get(d) ?? {
+        date: d, dau: 0, eff_dau: 0, new_users: 0, returning_users: 0,
+        total_msgs: 0, win_users: 0, linux_users: 0, mac_users: 0,
+      });
+    }
     d = addDays(d, 1);
   }
   return out;
