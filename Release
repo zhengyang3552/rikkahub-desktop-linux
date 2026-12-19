@@ -1,16 +1,16 @@
-Date: Wed, 16 Sep 2026 05:17:05 +0000
+Date: Sat, 19 Dec 2026 17:28:48 +0000
 Description: rikkahub-desktop Linux packages
 Label: rikkahub-desktop
 Origin: rikkahub-desktop
 MD5Sum:
- 767fda02e421d6c432797eb69d6108f5             1670 Packages
- 8a83c4e178f8fbd2b254595a9a62a53c              654 Packages.gz
+ 33e0331839cbf2de08ad930c4a853fd8             2516 Packages
+ 1a5e71f9386fed97db5cac1c995b53bc              732 Packages.gz
 SHA1:
- 493a027f86b4959ab654e55b440f7281c5f781fc             1670 Packages
- 9c9a4634ac49fae3e9138a0a1207d2eb040b1bbe              654 Packages.gz
+ 693dfd191d03eca5cf9999be58d616fa5d4fa6f9             2516 Packages
+ 86720fe21edde1eab20fee19530c48af9d57a574              732 Packages.gz
 SHA256:
- ca5a66cc49c98295e11677c0ea12a99dba133a9c646a07e4e5331b4d0a661804             1670 Packages
- bb3ee642d4c4c46f029633544825f12a191efde358b909b715967962e1164a75              654 Packages.gz
+ 034e6cee852371b8843bba919dbcd21f5976065d0d4d2b417cda8a4928dd76e8             2516 Packages
+ 7d24070e578c0a1c1be5626310ad2a51e363e26fad5ae2adefe17f3e7681761d              732 Packages.gz
 SHA512:
- afdaf52c787b9b92458374b2d9d37610b25033747f9052652abaf0c2186caa666a5e283becaad05ebbebc28e6fd30d018c84f046628b10681bd36099c5746ea2             1670 Packages
- 438934cf10bf842aa5d9126ee27918214bf7f6dc0c9b9489915845542043da25a4d589801ae146b02880b212efefeea2944a47de72237597eb36ba26103923af              654 Packages.gz
+ 8a4c8694a795284f837cb71722efe753bc5cd5ee88eaaedaa76e16e21e6bb7d0d92fcfe16870360551e7199ae8eac9de81f681d9faffb396bfb0c2b7644526d9             2516 Packages
+ db7c33618ef65c912b8743fcb030b0f57266be768123e1d616ad7fb038de2fbff96e135fb34972ddbfd5467ed6d9bcb49eeb8b066d7017d5744b0de754a3448f              732 Packages.gz
